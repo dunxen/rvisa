@@ -2,5 +2,50 @@
 name = "rvisa"
 version = "0.1.0"
 edition = "2024"
+description = "Pure Rust implementation of the VISA specification"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dunxen/rvisa"
+keywords = ["visa", "instrument", "test", "measurement", "usb", "usbtmc"]
+categories = ["hardware-support", "science"]
+
+[features]
+default = ["usb", "tcpip"]
+usb = ["dep:nusb"]
+tcpip = []
+serial = ["dep:tokio-serial"]
 
 [dependencies]
+# Async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros", "fs"] }
+tokio-stream = "0.1"
+async-trait = "0.1"
+futures = "0.3"
+
+# Error handling
+thiserror = "2"
+
+# Parsing
+nom = "7"
+regex = "1"
+
+# USB support (pure Rust, async)
+nusb = { version = "0.1", optional = true }
+
+# Serial port support
+tokio-serial = { version = "5", optional = true }
+
+# Buffer management
+bytes = "1"
+
+# Utilities
+parking_lot = "0.12"
+once_cell = "1"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-test = "0.4"
+ratatui = "0.29"
+crossterm = "0.28"

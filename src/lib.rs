@@ -1,14 +1,79 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! rvisa - A pure Rust implementation of the VISA specification.
+//!
+//! This library provides a Rust-native interface for communicating with
+//! test and measurement instruments using the VISA (Virtual Instrument
+//! Software Architecture) standard.
+//!
+//! # Features
+//!
+//! - **Async-first design** using Tokio
+//! - **USB TMC support** via the `usb` feature (enabled by default)
+//! - **TCP/IP support** via the `tcpip` feature (enabled by default)
+//! - **Pure Rust** - no dependency on NI-VISA or similar C libraries
+//!
+//! # Quick Start
+//!
+//! ```rust,no_run
+//! use rvisa::prelude::*;
+//!
+//! #[tokio::main]
+//! async fn main() -> rvisa::Result<()> {
+//!     // Open the default resource manager
+//!     let rm = DefaultRM::open().await?;
+//!
+//!     // Find all USB instruments
+//!     let mut finder = rm.find_resources("USB?*::INSTR").await?;
+//!     while let Some(rsrc) = finder.next().await {
+//!         println!("Found: {}", rsrc.to_resource_string());
+//!     }
+//!
+//!     // Open a specific instrument
+//!     let instr = rm.open_resource("USB0::0x1234::0x5678::SN::INSTR").await?;
+//!
+//!     // Query device identification
+//!     let idn = instr.query("*IDN?").await?;
+//!     println!("Device: {}", idn);
+//!
+//!     Ok(())
+//! }
+//! ```
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#![warn(missing_docs)]
+#![warn(rust_2018_idioms)]
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
+pub mod error;
+pub mod types;
+pub mod resource;
+
+#[cfg(feature = "usb")]
+pub mod usbtmc;
+
+pub mod interface;
+pub mod rm;
+pub mod session;
+pub mod attribute;
+
+// Re-export commonly used items
+pub use error::{Error, Result};
+pub use types::{StatusCode, ViSession, ViAccessMode};
+pub use resource::types::{InterfaceType, ResourceAddress, ResourceClass};
+pub use rm::DefaultRM;
+pub use session::Session;
+
+/// Prelude module for convenient imports.
+pub mod prelude {
+    //! The rvisa prelude.
+    //!
+    //! This module re-exports the most commonly used types and traits.
+    //!
+    //! ```rust
+    //! use rvisa::prelude::*;
+    //! ```
+
+    pub use crate::error::{Error, Result};
+    pub use crate::types::{StatusCode, ViSession, ViAccessMode};
+    pub use crate::resource::types::{InterfaceType, ResourceAddress, ResourceClass};
+    pub use crate::rm::DefaultRM;
+    pub use crate::session::Session;
+    pub use crate::attribute::Timeout;
 }
