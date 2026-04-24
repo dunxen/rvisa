@@ -60,11 +60,10 @@ pub use resource::types::{InterfaceType, ResourceAddress, ResourceClass};
 pub use rm::DefaultRM;
 pub use session::Session;
 
-/// Prelude module for convenient imports.
 pub mod prelude {
     //! The rvisa prelude.
     //!
-    //! This module re-exports the most commonly used types and traits.
+    //! Re-exports the most commonly used types and traits:
     //!
     //! ```rust
     //! use rvisa::prelude::*;

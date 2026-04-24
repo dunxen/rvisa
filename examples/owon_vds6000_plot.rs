@@ -416,13 +416,13 @@ async fn find_owon_device() -> rvisa::Result<Arc<Session>> {
     let mut finder = rm.find_resources("USB?*::INSTR").await?;
 
     while let Some(rsrc) = finder.next().await {
-        if let ResourceAddress::Usb(ref usb_addr) = rsrc {
-            if usb_addr.manufacturer_id == OWON_VID {
-                let resource_string = rsrc.to_resource_string();
-                let instr = rm.open_resource(&resource_string).await?;
-                instr.set_timeout(5000).await;
-                return Ok(instr);
-            }
+        if let ResourceAddress::Usb(ref usb_addr) = rsrc
+            && usb_addr.manufacturer_id == OWON_VID
+        {
+            let resource_string = rsrc.to_resource_string();
+            let instr = rm.open_resource(&resource_string).await?;
+            instr.set_timeout(5000).await;
+            return Ok(instr);
         }
     }
 
@@ -451,6 +451,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut last_refresh = std::time::Instant::now();
     let refresh_interval = Duration::from_millis(200);
     let mut auto_refresh = true;
+    let mut running = true;
 
     // Main loop
     loop {
@@ -463,44 +464,38 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
 
         // Poll for events with short timeout
-        if event::poll(Duration::from_millis(10))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') => {
-                            app.should_quit = true;
-                        }
-                        KeyCode::Char('r') => {
-                            app.refresh_waveform().await;
-                            last_refresh = std::time::Instant::now();
-                        }
-                        KeyCode::Char('p') => {
-                            // Toggle auto-refresh (pause)
-                            auto_refresh = !auto_refresh;
-                            app.status = if auto_refresh {
-                                "Auto-refresh ON".into()
-                            } else {
-                                "Auto-refresh OFF (paused)".into()
-                            };
-                        }
-                        KeyCode::Char('a') => {
-                            app.auto_scale().await;
-                        }
-                        KeyCode::Char(' ') => {
-                            // Toggle run/stop
-                            static mut RUNNING: bool = true;
-                            unsafe {
-                                if RUNNING {
-                                    app.stop_acquisition().await;
-                                } else {
-                                    app.run_acquisition().await;
-                                }
-                                RUNNING = !RUNNING;
-                            }
-                        }
-                        _ => {}
-                    }
+        if event::poll(Duration::from_millis(10))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            match key.code {
+                KeyCode::Char('q') => {
+                    app.should_quit = true;
                 }
+                KeyCode::Char('r') => {
+                    app.refresh_waveform().await;
+                    last_refresh = std::time::Instant::now();
+                }
+                KeyCode::Char('p') => {
+                    auto_refresh = !auto_refresh;
+                    app.status = if auto_refresh {
+                        "Auto-refresh ON".into()
+                    } else {
+                        "Auto-refresh OFF (paused)".into()
+                    };
+                }
+                KeyCode::Char('a') => {
+                    app.auto_scale().await;
+                }
+                KeyCode::Char(' ') => {
+                    if running {
+                        app.stop_acquisition().await;
+                    } else {
+                        app.run_acquisition().await;
+                    }
+                    running = !running;
+                }
+                _ => {}
             }
         }
 

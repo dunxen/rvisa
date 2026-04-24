@@ -39,11 +39,11 @@ async fn main() -> rvisa::Result<()> {
         println!("  Found: {}", rsrc_str);
 
         // Check if this is an OWON device (manufacturer_id is the USB vendor ID)
-        if let ResourceAddress::Usb(ref usb_addr) = rsrc {
-            if usb_addr.manufacturer_id == OWON_VID {
-                println!("    -> This is an OWON device!");
-                found_device = Some(rsrc);
-            }
+        if let ResourceAddress::Usb(ref usb_addr) = rsrc
+            && usb_addr.manufacturer_id == OWON_VID
+        {
+            println!("    -> This is an OWON device!");
+            found_device = Some(rsrc);
         }
     }
 

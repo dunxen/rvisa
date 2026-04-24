@@ -12,9 +12,10 @@ pub mod error;
 use async_trait::async_trait;
 use nusb::transfer::RequestBuffer;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::interface::DeviceConnection;
 use crate::resource::types::UsbAddress;
+use crate::types::StatusCode;
 
 pub use constants::*;
 pub use discovery::discover_devices;
@@ -22,9 +23,6 @@ pub use error::TmcError;
 
 /// USB TMC device connection.
 pub struct TmcDevice {
-    /// nusb device handle.
-    #[allow(dead_code)]
-    device: nusb::Device,
     /// Claimed interface.
     interface: nusb::Interface,
     /// Bulk-out endpoint address.
@@ -33,13 +31,16 @@ pub struct TmcDevice {
     bulk_in_ep: u8,
     /// bTag generator.
     btag: btag::BTagGenerator,
-    /// Device capabilities.
-    #[allow(dead_code)]
+    /// Device capabilities from GET_CAPABILITIES (`None` if the device didn't answer).
     capabilities: Option<Capabilities>,
-    /// Maximum transfer size.
-    #[allow(dead_code)]
+    /// Maximum bytes per REQUEST_DEV_DEP_MSG_IN transfer.
     max_transfer_size: usize,
 }
+
+/// Upper bound on CHECK_ABORT_*_STATUS polls before giving up.
+const ABORT_POLL_LIMIT: usize = 50;
+/// Delay between abort status polls.
+const ABORT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 impl TmcDevice {
     /// Open a USB TMC device.
@@ -47,31 +48,31 @@ impl TmcDevice {
         let device_info = discovery::find_device(address)?;
         let device = device_info.open()?;
 
-        // Find the USBTMC interface
         let config = device.active_configuration()?;
         let (interface_num, bulk_out_ep, bulk_in_ep) = find_tmc_interface(&config)?;
 
-        // Detach kernel driver if attached (e.g., Linux usbtmc driver) and claim interface.
-        // This is necessary on Linux where the kernel's usbtmc module may claim the device.
+        // Detach kernel driver if attached (e.g., Linux usbtmc module) and claim interface.
         let interface = device.detach_and_claim_interface(interface_num)?;
 
         let mut tmc = Self {
-            device,
             interface,
             bulk_out_ep,
             bulk_in_ep,
             btag: btag::BTagGenerator::new(),
             capabilities: None,
-            max_transfer_size: 64 * 1024, // 64KB default
+            max_transfer_size: 64 * 1024,
         };
 
-        // Get device capabilities
         tmc.capabilities = tmc.get_capabilities().await.ok();
 
         Ok(tmc)
     }
 
-    /// Get device capabilities via GET_CAPABILITIES request.
+    /// Device capabilities as reported by GET_CAPABILITIES, if available.
+    pub fn capabilities(&self) -> Option<&Capabilities> {
+        self.capabilities.as_ref()
+    }
+
     async fn get_capabilities(&self) -> Result<Capabilities> {
         let completion = self.interface.control_in(nusb::transfer::ControlIn {
             control_type: nusb::transfer::ControlType::Class,
@@ -86,7 +87,6 @@ impl TmcDevice {
         Ok(Capabilities::parse(&completion.data))
     }
 
-    /// Write data using DEV_DEP_MSG_OUT.
     async fn write_bulk(&mut self, data: &[u8]) -> Result<usize> {
         let btag = self.btag.next();
         let packet = transfer::build_dev_dep_msg_out(btag, data, true);
@@ -94,35 +94,57 @@ impl TmcDevice {
         let mut queue = self.interface.bulk_out_queue(self.bulk_out_ep);
         queue.submit(packet);
         let completion = queue.next_complete().await;
-        completion.status?;
+
+        if let Err(err) = completion.status {
+            // Endpoint may be halted or out-of-sync; run the spec-mandated
+            // abort sequence so the next transfer starts from a clean state.
+            let _ = self.abort_bulk_out(btag).await;
+            return Err(err.into());
+        }
 
         Ok(data.len())
     }
 
-    /// Read data using REQUEST_DEV_DEP_MSG_IN.
-    async fn read_bulk(&mut self, max_len: usize) -> Result<Vec<u8>> {
-        let btag = self.btag.next();
-        let request = transfer::build_request_dev_dep_msg_in(btag, max_len as u32);
+    async fn read_bulk(&mut self, max_len: usize, term_char: Option<u8>) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(max_len.min(self.max_transfer_size));
+        // Chunk request size by max_transfer_size so tiny/large max_len both work.
+        while out.len() < max_len {
+            let remaining = max_len - out.len();
+            let chunk = remaining.min(self.max_transfer_size);
+            let btag = self.btag.next();
+            let request = transfer::build_request_dev_dep_msg_in(btag, chunk as u32, term_char);
 
-        // Send the request
-        let mut out_queue = self.interface.bulk_out_queue(self.bulk_out_ep);
-        out_queue.submit(request);
-        let out_completion = out_queue.next_complete().await;
-        out_completion.status?;
+            let mut out_queue = self.interface.bulk_out_queue(self.bulk_out_ep);
+            out_queue.submit(request);
+            let out_completion = out_queue.next_complete().await;
+            if let Err(err) = out_completion.status {
+                let _ = self.abort_bulk_out(btag).await;
+                return Err(err.into());
+            }
 
-        // Read the response
-        let mut in_queue = self.interface.bulk_in_queue(self.bulk_in_ep);
-        let buf = RequestBuffer::new(max_len + transfer::HEADER_SIZE);
-        in_queue.submit(buf);
-        let in_completion = in_queue.next_complete().await;
-        in_completion.status?;
+            let mut in_queue = self.interface.bulk_in_queue(self.bulk_in_ep);
+            let buf = RequestBuffer::new(chunk + transfer::HEADER_SIZE);
+            in_queue.submit(buf);
+            let in_completion = in_queue.next_complete().await;
+            if let Err(err) = in_completion.status {
+                let _ = self.abort_bulk_in(btag).await;
+                return Err(err.into());
+            }
 
-        transfer::parse_dev_dep_msg_in(&in_completion.data)
+            let parsed = transfer::parse_dev_dep_msg_in(&in_completion.data)?;
+            let eom = parsed.eom;
+            out.extend_from_slice(&parsed.data);
+
+            if eom {
+                break;
+            }
+        }
+
+        Ok(out)
     }
 
     /// Clear the device.
     pub async fn clear(&mut self) -> Result<()> {
-        // INITIATE_CLEAR
         let completion = self.interface.control_in(nusb::transfer::ControlIn {
             control_type: nusb::transfer::ControlType::Class,
             recipient: nusb::transfer::Recipient::Interface,
@@ -133,9 +155,8 @@ impl TmcDevice {
         }).await;
         completion.status?;
 
-        // Poll CHECK_CLEAR_STATUS until complete
-        loop {
-            let check_completion = self.interface.control_in(nusb::transfer::ControlIn {
+        for _ in 0..ABORT_POLL_LIMIT {
+            let check = self.interface.control_in(nusb::transfer::ControlIn {
                 control_type: nusb::transfer::ControlType::Class,
                 recipient: nusb::transfer::Recipient::Interface,
                 request: ControlRequest::CheckClearStatus as u8,
@@ -143,19 +164,155 @@ impl TmcDevice {
                 index: self.interface.interface_number() as u16,
                 length: 2,
             }).await;
-            check_completion.status?;
+            check.status?;
 
-            let check = &check_completion.data;
-            if check.first().copied() == Some(TmcStatus::Success as u8) {
-                break;
+            match check.data.first().copied() {
+                Some(s) if s == TmcStatus::Success as u8 => return Ok(()),
+                Some(s) if s == TmcStatus::Pending as u8 => {}
+                _ => return Err(TmcError::ClearFailed.into()),
             }
-            if check.first().copied() != Some(TmcStatus::Pending as u8) {
-                return Err(TmcError::ClearFailed.into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(ABORT_POLL_INTERVAL).await;
+        }
+        Err(TmcError::ClearFailed.into())
+    }
+
+    /// Initiate abort-bulk-in on the given bTag, then poll until the endpoint
+    /// has drained. Called after a failed/cancelled bulk-IN transfer.
+    async fn abort_bulk_in(&self, btag: u8) -> Result<()> {
+        self.abort_bulk(
+            ControlRequest::InitiateAbortBulkIn,
+            ControlRequest::CheckAbortBulkInStatus,
+            btag,
+            self.bulk_in_ep,
+        )
+        .await
+    }
+
+    /// Initiate abort-bulk-out on the given bTag, then poll until the endpoint
+    /// has drained. Called after a failed/cancelled bulk-OUT transfer.
+    async fn abort_bulk_out(&self, btag: u8) -> Result<()> {
+        self.abort_bulk(
+            ControlRequest::InitiateAbortBulkOut,
+            ControlRequest::CheckAbortBulkOutStatus,
+            btag,
+            self.bulk_out_ep,
+        )
+        .await
+    }
+
+    async fn abort_bulk(
+        &self,
+        initiate: ControlRequest,
+        check: ControlRequest,
+        btag: u8,
+        endpoint: u8,
+    ) -> Result<()> {
+        let initiate_resp = self.interface.control_in(nusb::transfer::ControlIn {
+            control_type: nusb::transfer::ControlType::Class,
+            recipient: nusb::transfer::Recipient::Endpoint,
+            request: initiate as u8,
+            value: btag as u16,
+            index: endpoint as u16,
+            length: 2,
+        }).await;
+        // If the device already reports no transfer in progress, the endpoint
+        // is already clean — treat as success rather than an error.
+        if let Err(err) = initiate_resp.status {
+            return Err(err.into());
+        }
+        match initiate_resp.data.first().copied() {
+            Some(s) if s == TmcStatus::Success as u8 => {}
+            Some(s) if s == TmcStatus::TransferNotInProgress as u8 => return Ok(()),
+            _ => return Err(TmcError::AbortFailed.into()),
         }
 
+        for _ in 0..ABORT_POLL_LIMIT {
+            let status = self.interface.control_in(nusb::transfer::ControlIn {
+                control_type: nusb::transfer::ControlType::Class,
+                recipient: nusb::transfer::Recipient::Endpoint,
+                request: check as u8,
+                value: 0,
+                index: endpoint as u16,
+                length: 8,
+            }).await;
+            status.status?;
+
+            match status.data.first().copied() {
+                Some(s) if s == TmcStatus::Success as u8 => return Ok(()),
+                Some(s) if s == TmcStatus::Pending as u8 => {}
+                _ => return Err(TmcError::AbortFailed.into()),
+            }
+            tokio::time::sleep(ABORT_POLL_INTERVAL).await;
+        }
+        Err(TmcError::AbortFailed.into())
+    }
+
+    /// USB488 trigger message (MsgID 128 on bulk-OUT).
+    pub async fn trigger(&mut self) -> Result<()> {
+        let usb488 = self
+            .capabilities
+            .as_ref()
+            .map(|c| c.usb488_trigger)
+            .unwrap_or(false);
+        if !usb488 {
+            return Err(Error::new(StatusCode::ERROR_NSUP_OPER)
+                .with_context("device does not report USB488 trigger support"));
+        }
+
+        let btag = self.btag.next();
+        let mut packet = vec![0u8; transfer::HEADER_SIZE];
+        packet[0] = MsgId::Trigger as u8;
+        packet[1] = btag;
+        packet[2] = !btag;
+        // bytes 3..12 are reserved/zero per USB488 §3.2.2
+
+        let mut queue = self.interface.bulk_out_queue(self.bulk_out_ep);
+        queue.submit(packet);
+        let completion = queue.next_complete().await;
+        if let Err(err) = completion.status {
+            let _ = self.abort_bulk_out(btag).await;
+            return Err(err.into());
+        }
         Ok(())
+    }
+
+    /// USB488 read status byte (class control request 128).
+    pub async fn read_stb(&mut self) -> Result<u8> {
+        let is_usb488 = self
+            .capabilities
+            .as_ref()
+            .map(|c| c.is_usb488)
+            .unwrap_or(false);
+        if !is_usb488 {
+            return Err(Error::new(StatusCode::ERROR_NSUP_OPER)
+                .with_context("device is not USB488-compliant"));
+        }
+
+        // USB488 §4.3.1: READ_STATUS_BYTE returns a 3-byte response where
+        // byte 0 is USBTMC status, byte 1 is the tag echoed, and byte 2 is
+        // the status byte. We use the synchronous (no-interrupt-endpoint)
+        // mode: bTag in wValue, response contains STB in byte 2.
+        let btag = self.btag.next() & 0x7F; // USB488 requires bTag in 2..=127
+        let btag = if btag < 2 { 2 } else { btag };
+        let completion = self.interface.control_in(nusb::transfer::ControlIn {
+            control_type: nusb::transfer::ControlType::Class,
+            recipient: nusb::transfer::Recipient::Interface,
+            request: ControlRequest::ReadStatusByte as u8,
+            value: btag as u16,
+            index: self.interface.interface_number() as u16,
+            length: 3,
+        }).await;
+        completion.status?;
+
+        if completion.data.len() < 3 {
+            return Err(Error::new(StatusCode::ERROR_IO)
+                .with_context("short READ_STATUS_BYTE response"));
+        }
+        if completion.data[0] != TmcStatus::Success as u8 {
+            return Err(Error::new(StatusCode::ERROR_IO)
+                .with_context("READ_STATUS_BYTE returned non-success"));
+        }
+        Ok(completion.data[2])
     }
 }
 
@@ -175,19 +332,46 @@ impl DeviceConnection for TmcDevice {
     }
 
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        let data = self.read_bulk(buffer.len()).await?;
-        let len = data.len().min(buffer.len());
-        buffer[..len].copy_from_slice(&data[..len]);
-        Ok(len)
+        self.read_with_term_char(buffer, None).await
+    }
+
+    async fn read_with_term_char(
+        &mut self,
+        buffer: &mut [u8],
+        term_char: Option<u8>,
+    ) -> Result<usize> {
+        let data = self.read_bulk(buffer.len(), term_char).await?;
+        if data.len() > buffer.len() {
+            // read_bulk honors max_len so this shouldn't happen, but signal
+            // loudly rather than silently truncate if it ever does.
+            return Err(Error::new(StatusCode::ERROR_IO)
+                .with_context("buffer too small for device response"));
+        }
+        buffer[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+
+    fn supports_term_char(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .map(|c| c.term_char)
+            .unwrap_or(false)
     }
 
     async fn close(&mut self) -> Result<()> {
-        // Interface is automatically released when dropped
         Ok(())
     }
 
     async fn clear(&mut self) -> Result<()> {
         TmcDevice::clear(self).await
+    }
+
+    async fn trigger(&mut self) -> Result<()> {
+        TmcDevice::trigger(self).await
+    }
+
+    async fn read_stb(&mut self) -> Result<u8> {
+        TmcDevice::read_stb(self).await
     }
 }
 
@@ -261,7 +445,6 @@ impl Capabilities {
             ..Default::default()
         };
 
-        // USB488 capabilities
         if data.len() >= 16 {
             caps.is_usb488 = true;
             caps.usb488_is_488_2 = (data[14] & 0x04) != 0;

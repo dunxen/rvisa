@@ -6,8 +6,8 @@ A pure Rust implementation of the VISA (Virtual Instrument Software Architecture
 
 - **Pure Rust** - No C dependencies or bindings to NI-VISA/Keysight VISA
 - **Async-first** - Built on Tokio for efficient async I/O
-- **USB TMC** - Full USB Test & Measurement Class support via `nusb`
-- **Resource discovery** - Automatic detection of connected instruments
+- **USB TMC** - Full USB Test & Measurement Class support via `nusb`, including USB488 trigger/status-byte and termination-character reads
+- **Resource discovery** - Automatic detection of connected USB instruments (network discovery not yet implemented)
 - **VISA resource strings** - Standard parsing (`USB0::0x1234::0x5678::SERIAL::INSTR`)
 - **Pattern matching** - Find resources with glob patterns (`USB?*::INSTR`)
 
@@ -15,7 +15,8 @@ A pure Rust implementation of the VISA (Virtual Instrument Software Architecture
 
 | Interface | Status | Backend |
 |-----------|--------|---------|
-| USB TMC | Working | `nusb` |
+| USB TMC / USB488 | Working | `nusb` |
+| TCP/IP raw socket / INSTR | Partial — open/read/write only, no discovery | `tokio::net` |
 | TCP/IP (VXI-11, HiSLIP) | Planned | - |
 | Serial (RS-232) | Planned | `tokio-serial` |
 | GPIB | Planned | - |

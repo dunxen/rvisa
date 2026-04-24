@@ -2,11 +2,15 @@
 //!
 //! A session represents an open connection to a VISA resource.
 
+use std::time::Duration;
+
 use tokio::sync::Mutex;
 
-use crate::error::Result;
+use crate::attribute::Timeout;
+use crate::error::{Error, Result};
 use crate::interface::{DeviceConnection, SessionId};
 use crate::resource::types::ResourceAddress;
+use crate::types::StatusCode;
 
 /// Represents an open session to a VISA resource.
 pub struct Session {
@@ -44,8 +48,36 @@ impl Default for SessionAttributes {
     }
 }
 
+/// Run a future under the session's configured timeout, if any.
+async fn with_timeout<F, T>(timeout_ms: u32, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match Timeout::from_millis(timeout_ms).as_duration() {
+        // Infinite timeout: don't wrap.
+        None => fut.await,
+        Some(d) if d.is_zero() => {
+            // Immediate — give the op a single poll, then time out.
+            match tokio::time::timeout(Duration::from_millis(1), fut).await {
+                Ok(r) => r,
+                Err(_) => Err(Error::new(StatusCode::ERROR_TMO)
+                    .with_context("I/O timed out (immediate)")),
+            }
+        }
+        Some(d) => match tokio::time::timeout(d, fut).await {
+            Ok(r) => r,
+            Err(_) => Err(Error::new(StatusCode::ERROR_TMO)
+                .with_context("I/O timed out")),
+        },
+    }
+}
+
 impl Session {
     /// Create a new session.
+    #[cfg_attr(
+        not(any(feature = "usb", feature = "tcpip")),
+        allow(dead_code)
+    )]
     pub(crate) fn new(
         id: SessionId,
         address: ResourceAddress,
@@ -74,16 +106,34 @@ impl Session {
         self.address.to_resource_string()
     }
 
+    async fn timeout_ms(&self) -> u32 {
+        self.attributes.lock().await.timeout_ms
+    }
+
     /// Write data to the device.
     pub async fn write(&self, data: &[u8]) -> Result<usize> {
-        let mut conn = self.connection.lock().await;
-        conn.write(data).await
+        let timeout_ms = self.timeout_ms().await;
+        with_timeout(timeout_ms, async {
+            let mut conn = self.connection.lock().await;
+            conn.write(data).await
+        })
+        .await
     }
 
     /// Read data from the device.
     pub async fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        let mut conn = self.connection.lock().await;
-        conn.read(buffer).await
+        let (timeout_ms, term_char) = {
+            let attrs = self.attributes.lock().await;
+            (
+                attrs.timeout_ms,
+                attrs.term_char_enabled.then_some(attrs.term_char),
+            )
+        };
+        with_timeout(timeout_ms, async {
+            let mut conn = self.connection.lock().await;
+            conn.read_with_term_char(buffer, term_char).await
+        })
+        .await
     }
 
     /// Write a string with newline (convenience method).
@@ -104,7 +154,7 @@ impl Session {
         let n = self.read(&mut buffer).await?;
         buffer.truncate(n);
         String::from_utf8(buffer).map_err(|e| {
-            crate::error::Error::new(crate::types::StatusCode::ERROR_IO)
+            Error::new(StatusCode::ERROR_IO)
                 .with_context("invalid UTF-8 in response")
                 .with_source(e)
         })
@@ -137,15 +187,31 @@ impl Session {
 
     /// Set timeout in milliseconds.
     pub async fn set_timeout(&self, timeout_ms: u32) {
-        let mut attrs = self.attributes.lock().await;
-        attrs.timeout_ms = timeout_ms;
+        self.attributes.lock().await.timeout_ms = timeout_ms;
     }
 
-    /// Set termination character.
-    pub async fn set_term_char(&self, term_char: u8, enabled: bool) {
+    /// Set timeout using the typed `Timeout` enum.
+    pub async fn set_timeout_value(&self, timeout: Timeout) {
+        self.set_timeout(timeout.as_millis()).await;
+    }
+
+    /// Enable/disable the termination character and set its value.
+    ///
+    /// Returns an error if the caller tries to enable TermChar on a transport
+    /// that doesn't support it (e.g. a USBTMC device whose GET_CAPABILITIES
+    /// reported no TermChar support).
+    pub async fn set_term_char(&self, term_char: u8, enabled: bool) -> Result<()> {
+        if enabled {
+            let conn = self.connection.lock().await;
+            if !conn.supports_term_char() {
+                return Err(Error::new(StatusCode::ERROR_NSUP_ATTR)
+                    .with_context("device does not support termination character"));
+            }
+        }
         let mut attrs = self.attributes.lock().await;
         attrs.term_char = term_char;
         attrs.term_char_enabled = enabled;
+        Ok(())
     }
 
     /// Close the session.
@@ -179,5 +245,72 @@ impl std::fmt::Debug for Session {
             .field("id", &self.id)
             .field("address", &self.address)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::time::Duration;
+
+    use crate::interface::SessionId;
+    use crate::resource::types::{ResourceAddress, ResourceClass, UsbAddress};
+
+    struct BlockingConnection;
+
+    #[async_trait]
+    impl DeviceConnection for BlockingConnection {
+        async fn write(&mut self, _data: &[u8]) -> Result<usize> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn read(&mut self, _buffer: &mut [u8]) -> Result<usize> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_session() -> Session {
+        let addr = ResourceAddress::Usb(UsbAddress {
+            board: 0,
+            manufacturer_id: 0x1234,
+            model_code: 0x5678,
+            serial_number: "T".into(),
+            interface_number: None,
+            resource_class: ResourceClass::Instr,
+        });
+        Session::new(SessionId::new(1), addr, Box::new(BlockingConnection))
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn write_times_out() {
+        let session = make_session();
+        session.set_timeout(50).await;
+        let start = tokio::time::Instant::now();
+        let err = session.write(b"hello").await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_TMO);
+        assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn read_times_out() {
+        let session = make_session();
+        session.set_timeout(50).await;
+        let mut buf = [0u8; 8];
+        let err = session.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_TMO);
+    }
+
+    #[tokio::test]
+    async fn set_term_char_requires_support() {
+        let session = make_session();
+        let err = session.set_term_char(b'\n', true).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_NSUP_ATTR);
+        // Disabling is always allowed.
+        session.set_term_char(b'\n', false).await.unwrap();
     }
 }

@@ -26,12 +26,12 @@ pub fn find_device(address: &UsbAddress) -> Result<nusb::DeviceInfo> {
             && info.product_id() == address.model_code
         {
             // Check serial number if specified
-            if !address.serial_number.is_empty() && address.serial_number != "0" {
-                if let Some(serial) = info.serial_number() {
-                    if serial != address.serial_number {
-                        continue;
-                    }
-                }
+            if !address.serial_number.is_empty()
+                && address.serial_number != "0"
+                && let Some(serial) = info.serial_number()
+                && serial != address.serial_number
+            {
+                continue;
             }
             return Ok(info);
         }

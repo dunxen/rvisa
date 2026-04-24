@@ -99,6 +99,27 @@ pub trait DeviceConnection: Send + Sync {
     /// Read data from the device.
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize>;
 
+    /// Read data, optionally terminating on a specific byte.
+    ///
+    /// For protocols that can ask the device to stop sending early when a
+    /// termination character is encountered (e.g. USBTMC REQUEST_DEV_DEP_MSG_IN
+    /// with bmTransferAttributes bit 1 set), the connection can honor the hint.
+    /// Connections without native support should fall back to the plain `read`.
+    async fn read_with_term_char(
+        &mut self,
+        buffer: &mut [u8],
+        _term_char: Option<u8>,
+    ) -> Result<usize> {
+        self.read(buffer).await
+    }
+
+    /// Check whether the underlying protocol supports a specific termination
+    /// character mode. Defaults to `false`; connections that support it
+    /// (e.g. USBTMC devices whose GET_CAPABILITIES reports TermChar) override.
+    fn supports_term_char(&self) -> bool {
+        false
+    }
+
     /// Close the connection.
     async fn close(&mut self) -> Result<()>;
 
@@ -109,7 +130,10 @@ pub trait DeviceConnection: Send + Sync {
 
     /// Trigger the device.
     async fn trigger(&mut self) -> Result<()> {
-        Ok(())
+        use crate::error::Error;
+        use crate::types::StatusCode;
+        Err(Error::new(StatusCode::ERROR_NSUP_OPER)
+            .with_context("trigger not supported"))
     }
 
     /// Read the status byte (for IEEE 488.2 devices).

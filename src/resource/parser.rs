@@ -139,23 +139,19 @@ fn parse_usb(input: &str) -> IResult<&str, ResourceAddress> {
 
 /// Parse optional USB parts: interface_number and/or resource class.
 fn parse_usb_optional_parts(input: &str) -> IResult<&str, (Option<u8>, ResourceClass)> {
-    // Try interface number first
     if let Ok((remaining, iface)) = parse_decimal_u8(input) {
-        // Check for resource class after interface number
-        if let Ok((remaining2, _)) = separator(remaining) {
-            if let Ok((remaining3, class)) = parse_resource_class(remaining2) {
-                return Ok((remaining3, (Some(iface), class)));
-            }
+        if let Ok((remaining2, _)) = separator(remaining)
+            && let Ok((remaining3, class)) = parse_resource_class(remaining2)
+        {
+            return Ok((remaining3, (Some(iface), class)));
         }
         return Ok((remaining, (Some(iface), ResourceClass::Instr)));
     }
 
-    // Try resource class only
     if let Ok((remaining, class)) = parse_resource_class(input) {
         return Ok((remaining, (None, class)));
     }
 
-    // Nothing found
     Ok((input, (None, ResourceClass::Instr)))
 }
 
@@ -180,25 +176,22 @@ fn parse_tcpip(input: &str) -> IResult<&str, ResourceAddress> {
     let (input, host) = parse_host(input)?;
 
     // Try SOCKET format first (host::port::SOCKET)
-    if let Ok((remaining, _)) = separator(input) {
-        if let Ok((remaining2, port)) = parse_decimal_u16(remaining) {
-            if let Ok((remaining3, _)) = separator(remaining2) {
-                if let Ok((remaining4, class)) = parse_resource_class(remaining3) {
-                    if class == ResourceClass::Socket {
-                        return Ok((
-                            remaining4,
-                            ResourceAddress::TcpIp(TcpIpAddress {
-                                board,
-                                host: host.to_string(),
-                                lan_device_name: None,
-                                port: Some(port),
-                                resource_class: ResourceClass::Socket,
-                            }),
-                        ));
-                    }
-                }
-            }
-        }
+    if let Ok((remaining, _)) = separator(input)
+        && let Ok((remaining2, port)) = parse_decimal_u16(remaining)
+        && let Ok((remaining3, _)) = separator(remaining2)
+        && let Ok((remaining4, class)) = parse_resource_class(remaining3)
+        && class == ResourceClass::Socket
+    {
+        return Ok((
+            remaining4,
+            ResourceAddress::TcpIp(TcpIpAddress {
+                board,
+                host: host.to_string(),
+                lan_device_name: None,
+                port: Some(port),
+                resource_class: ResourceClass::Socket,
+            }),
+        ));
     }
 
     // Parse as INSTR format
@@ -252,18 +245,15 @@ fn parse_gpib(input: &str) -> IResult<&str, ResourceAddress> {
 
 /// Parse optional GPIB parts: secondary_address and/or resource class.
 fn parse_gpib_optional_parts(input: &str) -> IResult<&str, (Option<u8>, ResourceClass)> {
-    // Try secondary address first
     if let Ok((remaining, secondary)) = parse_decimal_u8(input) {
-        // Check for resource class
-        if let Ok((remaining2, _)) = separator(remaining) {
-            if let Ok((remaining3, class)) = parse_resource_class(remaining2) {
-                return Ok((remaining3, (Some(secondary), class)));
-            }
+        if let Ok((remaining2, _)) = separator(remaining)
+            && let Ok((remaining3, class)) = parse_resource_class(remaining2)
+        {
+            return Ok((remaining3, (Some(secondary), class)));
         }
         return Ok((remaining, (Some(secondary), ResourceClass::Instr)));
     }
 
-    // Try resource class only
     if let Ok((remaining, class)) = parse_resource_class(input) {
         return Ok((remaining, (None, class)));
     }

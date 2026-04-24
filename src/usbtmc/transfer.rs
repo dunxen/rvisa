@@ -8,6 +8,15 @@ use super::constants::MsgId;
 /// Header size for all USBTMC bulk messages.
 pub const HEADER_SIZE: usize = 12;
 
+/// Parsed DEV_DEP_MSG_IN response.
+#[derive(Debug, Clone)]
+pub struct MsgInResponse {
+    /// Payload bytes (header stripped).
+    pub data: Vec<u8>,
+    /// End-of-message bit from bmTransferAttributes.
+    pub eom: bool,
+}
+
 /// Build a DEV_DEP_MSG_OUT packet.
 ///
 /// Format:
@@ -26,30 +35,28 @@ pub fn build_dev_dep_msg_out(btag: u8, data: &[u8], eom: bool) -> Vec<u8> {
 
     let mut packet = vec![0u8; total_size];
 
-    // Header
     packet[0] = MsgId::DevDepMsgOut as u8;
     packet[1] = btag;
     packet[2] = !btag;
-    packet[3] = 0; // Reserved
+    packet[3] = 0;
 
-    // Transfer size (little endian)
     packet[4..8].copy_from_slice(&transfer_size.to_le_bytes());
 
-    // Transfer attributes (bit 0 = EOM)
     packet[8] = if eom { 0x01 } else { 0x00 };
     packet[9] = 0;
     packet[10] = 0;
     packet[11] = 0;
 
-    // Data
     packet[HEADER_SIZE..HEADER_SIZE + data.len()].copy_from_slice(data);
-
-    // Padding is already zero
 
     packet
 }
 
 /// Build a REQUEST_DEV_DEP_MSG_IN packet.
+///
+/// When `term_char` is `Some(c)`, bmTransferAttributes bit 1 (TermCharEnabled) is set
+/// and byte 9 carries the termination character, so the device stops the transfer
+/// as soon as it sees `c` in the outgoing data (USBTMC 1.00 §3.2.2).
 ///
 /// Format:
 /// - Byte 0: MsgID (2)
@@ -60,7 +67,11 @@ pub fn build_dev_dep_msg_out(btag: u8, data: &[u8], eom: bool) -> Vec<u8> {
 /// - Byte 8: bmTransferAttributes (bit 1 = TermCharEnabled)
 /// - Byte 9: TermChar
 /// - Bytes 10-11: Reserved
-pub fn build_request_dev_dep_msg_in(btag: u8, max_transfer_size: u32) -> Vec<u8> {
+pub fn build_request_dev_dep_msg_in(
+    btag: u8,
+    max_transfer_size: u32,
+    term_char: Option<u8>,
+) -> Vec<u8> {
     let mut packet = vec![0u8; HEADER_SIZE];
 
     packet[0] = MsgId::DevDepMsgIn as u8;
@@ -70,9 +81,16 @@ pub fn build_request_dev_dep_msg_in(btag: u8, max_transfer_size: u32) -> Vec<u8>
 
     packet[4..8].copy_from_slice(&max_transfer_size.to_le_bytes());
 
-    // No termination character by default
-    packet[8] = 0;
-    packet[9] = 0;
+    match term_char {
+        Some(c) => {
+            packet[8] = 0x02;
+            packet[9] = c;
+        }
+        None => {
+            packet[8] = 0;
+            packet[9] = 0;
+        }
+    }
     packet[10] = 0;
     packet[11] = 0;
 
@@ -80,21 +98,17 @@ pub fn build_request_dev_dep_msg_in(btag: u8, max_transfer_size: u32) -> Vec<u8>
 }
 
 /// Parse a DEV_DEP_MSG_IN response.
-///
-/// Returns the message data (without header).
-pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<Vec<u8>> {
+pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
     if data.len() < HEADER_SIZE {
         return Err(Error::new(StatusCode::ERROR_IO)
             .with_context("response too short"));
     }
 
-    // Verify message ID
     if data[0] != MsgId::DevDepMsgIn as u8 {
         return Err(Error::new(StatusCode::ERROR_IO)
             .with_context(format!("unexpected message ID: {}", data[0])));
     }
 
-    // Verify bTag inverse
     let btag = data[1];
     let btag_inverse = data[2];
     if btag_inverse != !btag {
@@ -102,16 +116,18 @@ pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<Vec<u8>> {
             .with_context("bTag verification failed"));
     }
 
-    // Get transfer size
     let transfer_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let eom = (data[8] & 0x01) != 0;
 
-    // Extract data
     if data.len() < HEADER_SIZE + transfer_size {
         return Err(Error::new(StatusCode::ERROR_IO)
             .with_context("response data truncated"));
     }
 
-    Ok(data[HEADER_SIZE..HEADER_SIZE + transfer_size].to_vec())
+    Ok(MsgInResponse {
+        data: data[HEADER_SIZE..HEADER_SIZE + transfer_size].to_vec(),
+        eom,
+    })
 }
 
 #[cfg(test)]
@@ -123,10 +139,10 @@ mod tests {
         let data = b"*IDN?\n";
         let packet = build_dev_dep_msg_out(1, data, true);
 
-        assert_eq!(packet[0], 1); // MsgID
-        assert_eq!(packet[1], 1); // bTag
-        assert_eq!(packet[2], !1u8); // bTagInverse
-        assert_eq!(packet[8], 1); // EOM = true
+        assert_eq!(packet[0], 1);
+        assert_eq!(packet[1], 1);
+        assert_eq!(packet[2], !1u8);
+        assert_eq!(packet[8], 1);
 
         let transfer_size = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
         assert_eq!(transfer_size, 6);
@@ -134,8 +150,53 @@ mod tests {
 
     #[test]
     fn test_padding() {
-        // 5 bytes of data should be padded to 8 (next 4-byte boundary)
         let packet = build_dev_dep_msg_out(1, b"hello", true);
-        assert_eq!(packet.len(), HEADER_SIZE + 8); // 12 + 5 + 3 padding
+        assert_eq!(packet.len(), HEADER_SIZE + 8);
+    }
+
+    #[test]
+    fn test_request_dev_dep_msg_in_no_termchar() {
+        let packet = build_request_dev_dep_msg_in(7, 1024, None);
+        assert_eq!(packet[0], 2);
+        assert_eq!(packet[1], 7);
+        assert_eq!(packet[8], 0);
+        assert_eq!(packet[9], 0);
+    }
+
+    #[test]
+    fn test_request_dev_dep_msg_in_with_termchar() {
+        let packet = build_request_dev_dep_msg_in(3, 4096, Some(b'\n'));
+        assert_eq!(packet[8], 0x02);
+        assert_eq!(packet[9], b'\n');
+    }
+
+    #[test]
+    fn test_parse_dev_dep_msg_in_eom() {
+        let mut packet = vec![0u8; HEADER_SIZE + 3];
+        packet[0] = MsgId::DevDepMsgIn as u8;
+        packet[1] = 5;
+        packet[2] = !5u8;
+        packet[4..8].copy_from_slice(&3u32.to_le_bytes());
+        packet[8] = 0x01;
+        packet[HEADER_SIZE..].copy_from_slice(b"abc");
+
+        let resp = parse_dev_dep_msg_in(&packet).unwrap();
+        assert_eq!(resp.data, b"abc");
+        assert!(resp.eom);
+    }
+
+    #[test]
+    fn test_parse_dev_dep_msg_in_not_eom() {
+        let mut packet = vec![0u8; HEADER_SIZE + 2];
+        packet[0] = MsgId::DevDepMsgIn as u8;
+        packet[1] = 9;
+        packet[2] = !9u8;
+        packet[4..8].copy_from_slice(&2u32.to_le_bytes());
+        packet[8] = 0x00;
+        packet[HEADER_SIZE..].copy_from_slice(b"xy");
+
+        let resp = parse_dev_dep_msg_in(&packet).unwrap();
+        assert_eq!(resp.data, b"xy");
+        assert!(!resp.eom);
     }
 }

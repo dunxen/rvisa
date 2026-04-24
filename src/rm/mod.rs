@@ -171,11 +171,11 @@ impl DefaultRM {
                 if let Ok(resources) = interface.enumerate_resources().await {
                     for resource in resources {
                         let resource_string = resource.to_resource_string();
-                        if pattern_clone.matches(&resource_string) {
-                            if tx.send(resource).await.is_err() {
-                                // Receiver dropped, stop enumeration
-                                return;
-                            }
+                        if pattern_clone.matches(&resource_string)
+                            && tx.send(resource).await.is_err()
+                        {
+                            // Receiver dropped, stop enumeration
+                            return;
                         }
                     }
                 }
@@ -242,9 +242,8 @@ impl FindList {
 
     /// Get the next resource in the list (async).
     pub async fn next(&mut self) -> Option<ResourceAddress> {
-        self.receiver.recv().await.map(|addr| {
+        self.receiver.recv().await.inspect(|_| {
             self.count += 1;
-            addr
         })
     }
 
