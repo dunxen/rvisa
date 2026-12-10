@@ -32,7 +32,7 @@ rvisa = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-The minimum supported Rust version (MSRV) is **1.88**.
+rvisa targets the latest stable Rust.
 
 ### Linux USB Permissions
 

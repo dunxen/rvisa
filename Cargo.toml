@@ -2,7 +2,6 @@
 name = "rvisa"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
 description = "Pure Rust implementation of the VISA specification"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dunxen/rvisa"
