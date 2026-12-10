@@ -96,6 +96,11 @@ impl DefaultRM {
             rm.register_interface(Arc::new(crate::interface::tcpip::TcpIpInterface::new()));
         }
 
+        #[cfg(feature = "serial")]
+        {
+            rm.register_interface(Arc::new(crate::interface::serial::SerialInterface::new()));
+        }
+
         Ok(rm)
     }
 

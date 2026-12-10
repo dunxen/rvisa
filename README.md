@@ -19,7 +19,7 @@ A pure Rust implementation of the VISA (Virtual Instrument Software Architecture
 | TCP/IP VXI-11 (`TCPIP::host[::inst0]::INSTR`) | Working — read/write, clear, trigger, status byte | built-in ONC RPC |
 | TCP/IP raw socket (`TCPIP::host::port::SOCKET`) | Working | `tokio::net` |
 | TCP/IP HiSLIP (`TCPIP::host::hislip0[,port]::INSTR`) | Working — read/write, device clear, trigger, status byte | built-in |
-| Serial (RS-232) | Planned | `tokio-serial` |
+| Serial (`ASRL1::INSTR`, `ASRL/dev/ttyUSB0::INSTR`) | Working — read/write, clear, port settings | `tokio-serial` |
 | GPIB | Planned | - |
 
 ## Installation
@@ -61,6 +61,18 @@ Reload rules: `sudo udevadm control --reload-rules && sudo udevadm trigger`
 - If an I/O operation times out, the transfer is aborted using the USBTMC
   abort sequence before the next operation, so a late response is never
   returned as the answer to a later query.
+
+### Serial resource strings
+
+- `ASRLn::INSTR` opens `COMn` on Windows and `/dev/ttyS<n-1>` on Linux and
+  macOS. A port can also be named directly: `ASRL/dev/ttyUSB0::INSTR`,
+  `ASRLCOM3::INSTR`. Discovery lists ports by name on Linux and macOS.
+- Ports open at 9600 baud, 8N1, no flow control. Change this with the
+  `ASRL_BAUD`, `ASRL_DATA_BITS`, `ASRL_PARITY`, `ASRL_STOP_BITS` and
+  `ASRL_FLOW_CNTRL` attributes (values in `rvisa::attribute::asrl`).
+- As in VISA, reads end at the termination character (`\n`), which is
+  reported as END (`ASRL_END_IN` is `END_TERMCHAR`). Mark/space parity,
+  1.5 stop bits, DTR/DSR flow control and break-based END aren't supported.
 
 ## Usage
 
@@ -218,7 +230,7 @@ rvisa/
 | Dependencies | Pure Rust | C runtime, kernel drivers |
 | Async support | Native | Polling/callbacks |
 | Binary size | Small | Large (~500MB installed) |
-| Cross-platform | Linux (more planned) | Windows, Linux, macOS |
+| Cross-platform | Linux, macOS, Windows (CI-tested; hardware-tested on Linux) | Windows, Linux, macOS |
 | Interface coverage | USB TMC, VXI-11, HiSLIP, raw socket | All interfaces |
 
 ## License

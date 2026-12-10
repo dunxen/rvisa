@@ -132,8 +132,12 @@ pub struct GpibAddress {
 /// Parsed serial resource address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SerialAddress {
-    /// Port number.
+    /// Port number (`ASRL1` is COM1 on Windows and `/dev/ttyS0` elsewhere).
+    /// 0 when the port is given by name.
     pub board: u16,
+    /// The port's system name, for resource strings such as
+    /// `ASRL/dev/ttyUSB0::INSTR` or `ASRLCOM3::INSTR`.
+    pub port_name: Option<String>,
     /// Resource class.
     pub resource_class: ResourceClass,
 }
@@ -228,9 +232,10 @@ impl ResourceAddress {
                 s.push_str("::INSTR");
                 s
             }
-            Self::Serial(addr) => {
-                format!("ASRL{}::INSTR", addr.board)
-            }
+            Self::Serial(addr) => match &addr.port_name {
+                Some(name) => format!("ASRL{name}::INSTR"),
+                None => format!("ASRL{}::INSTR", addr.board),
+            },
         }
     }
 }
@@ -238,5 +243,21 @@ impl ResourceAddress {
 impl fmt::Display for ResourceAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_resource_string())
+    }
+}
+
+impl SerialAddress {
+    /// The system name of the port to open: the explicit name if there is
+    /// one, otherwise `COM<board>` on Windows and `/dev/ttyS<board - 1>`
+    /// elsewhere.
+    pub fn system_port_name(&self) -> String {
+        if let Some(name) = &self.port_name {
+            return name.clone();
+        }
+        if cfg!(windows) {
+            format!("COM{}", self.board)
+        } else {
+            format!("/dev/ttyS{}", self.board.saturating_sub(1))
+        }
     }
 }

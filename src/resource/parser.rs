@@ -48,14 +48,17 @@ pub fn parse_resource_string(input: &str) -> Result<ResourceAddress> {
 
     let p = Parser { input };
     let components = p.split_components()?;
-    let (prefix, board) = p.parse_interface(components[0])?;
     let rest = &components[1..];
+    if let Some(name) = serial_port_name(components[0]) {
+        return p.parse_serial(0, Some(name), rest);
+    }
+    let (prefix, board) = p.parse_interface(components[0])?;
 
     match prefix.to_ascii_uppercase().as_str() {
         "USB" => p.parse_usb(board, rest),
         "TCPIP" => p.parse_tcpip(board, rest),
         "GPIB" => p.parse_gpib(board, rest),
-        "ASRL" => p.parse_serial(board, rest),
+        "ASRL" => p.parse_serial(board, None, rest),
         _ => Err(p.invalid(format!("unknown interface type '{prefix}'"))),
     }
 }
@@ -358,7 +361,12 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn parse_serial(&self, board: u16, rest: &[&str]) -> Result<ResourceAddress> {
+    fn parse_serial(
+        &self,
+        board: u16,
+        port_name: Option<&str>,
+        rest: &[&str],
+    ) -> Result<ResourceAddress> {
         let resource_class = match rest {
             [] => ResourceClass::Instr,
             [class] => self.expect_class(class, InterfaceType::Serial, &[ResourceClass::Instr])?,
@@ -366,9 +374,23 @@ impl<'a> Parser<'a> {
         };
         Ok(ResourceAddress::Serial(SerialAddress {
             board,
+            port_name: port_name.map(str::to_string),
             resource_class,
         }))
     }
+}
+
+/// The port name in `ASRL/dev/ttyUSB0` or `ASRLCOM3`, if `component` is a
+/// serial interface given by name rather than number.
+fn serial_port_name(component: &str) -> Option<&str> {
+    if !component.get(..4)?.eq_ignore_ascii_case("ASRL") {
+        return None;
+    }
+    let name = &component[4..];
+    let is_com = name.len() > 3
+        && name[..3].eq_ignore_ascii_case("COM")
+        && name[3..].bytes().all(|b| b.is_ascii_digit());
+    (name.starts_with('/') && name.len() > 1 || is_com).then_some(name)
 }
 
 /// Recognise a resource class name, case-insensitively.
@@ -520,6 +542,31 @@ mod tests {
             other => panic!("expected serial address, got {other:?}"),
         }
         assert!(parse_resource_string("ASRL7").is_ok());
+
+        for (s, name) in [
+            ("ASRL/dev/ttyUSB0::INSTR", "/dev/ttyUSB0"),
+            (
+                "asrl/dev/cu.usbserial-A10K::INSTR",
+                "/dev/cu.usbserial-A10K",
+            ),
+            ("ASRLCOM3::INSTR", "COM3"),
+            ("ASRLcom12", "com12"),
+        ] {
+            match parse_resource_string(s).unwrap() {
+                ResourceAddress::Serial(a) => {
+                    assert_eq!((a.board, a.port_name.as_deref()), (0, Some(name)), "{s}")
+                }
+                other => panic!("expected serial address, got {other:?}"),
+            }
+        }
+        for s in [
+            "ASRL/::INSTR",
+            "ASRLCOM::INSTR",
+            "ASRLCOMX::INSTR",
+            "ASRL/dev/x::SOCKET",
+        ] {
+            assert_invalid(s);
+        }
     }
 
     #[test]
@@ -682,9 +729,14 @@ mod tests {
         }
 
         fn serial_address() -> impl Strategy<Value = ResourceAddress> {
-            any::<u16>().prop_map(|board| {
+            prop_oneof![
+                any::<u16>().prop_map(|board| (board, None)),
+                "(/dev/tty[A-Za-z0-9._-]{1,8}|COM[0-9]{1,3})".prop_map(|n| (0, Some(n))),
+            ]
+            .prop_map(|(board, port_name)| {
                 ResourceAddress::Serial(SerialAddress {
                     board,
+                    port_name,
                     resource_class: ResourceClass::Instr,
                 })
             })

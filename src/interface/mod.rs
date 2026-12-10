@@ -9,6 +9,9 @@ pub mod usb;
 #[cfg(feature = "tcpip")]
 pub mod tcpip;
 
+#[cfg(feature = "serial")]
+pub mod serial;
+
 #[cfg(test)]
 pub(crate) mod mock;
 
