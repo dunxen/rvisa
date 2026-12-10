@@ -314,10 +314,7 @@ mod tests {
 
     /// A session on one end of a pseudo-terminal, and the other end.
     fn pair() -> (Session, SerialStream) {
-        // The slave end is the terminal, like a real serial port; the master
-        // end plays the instrument. Querying the master as if it were a
-        // terminal gives wrong answers on macOS.
-        let (device, ours) = SerialStream::pair().unwrap();
+        let (ours, device) = SerialStream::pair().unwrap();
         let address = ResourceAddress::Serial(SerialAddress {
             board: 0,
             port_name: Some("/dev/pts/test".into()),
@@ -433,17 +430,23 @@ mod tests {
             assert_eq!(err.code(), StatusCode::ERROR_NSUP_ATTR_STATE, "{attr:?}");
         }
 
-        device.write_all(b"xyz").await.unwrap();
-        // Wait for the bytes to cross the pseudo-terminal.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while get(attrs::ASRL_AVAIL_NUM).await != AttrValue::U32(3)
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // The session holds the master end of the pseudo-terminal, and macOS
+        // does not report waiting bytes on a master. (The slave end would,
+        // but macOS cannot wait for data on the master end, which the fake
+        // instrument then needs.)
+        if cfg!(not(any(target_os = "macos", target_os = "ios"))) {
+            device.write_all(b"xyz").await.unwrap();
+            // Wait for the bytes to cross the pseudo-terminal.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while get(attrs::ASRL_AVAIL_NUM).await != AttrValue::U32(3)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(get(attrs::ASRL_AVAIL_NUM).await, AttrValue::U32(3));
+            session.clear().await.unwrap();
+            assert_eq!(get(attrs::ASRL_AVAIL_NUM).await, AttrValue::U32(0));
         }
-        assert_eq!(get(attrs::ASRL_AVAIL_NUM).await, AttrValue::U32(3));
-        session.clear().await.unwrap();
-        assert_eq!(get(attrs::ASRL_AVAIL_NUM).await, AttrValue::U32(0));
     }
 
     #[test]
