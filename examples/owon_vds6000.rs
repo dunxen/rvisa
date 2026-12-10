@@ -18,8 +18,8 @@
 use rvisa::prelude::*;
 use std::time::Duration;
 
-/// OWON USB Vendor ID
-const OWON_VID: u16 = 0x5345;
+mod owon;
+use owon::{OWON_VID, WaveformPacket, parse_measurement};
 
 #[tokio::main]
 async fn main() -> rvisa::Result<()> {
@@ -71,220 +71,145 @@ async fn main() -> rvisa::Result<()> {
 
     // Reset the device to known state (optional)
     println!("\n--- Resetting device ---");
-    instr.write(b"*RST\n").await?;
+    instr.write_string("*RST").await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Query and display current horizontal scale
+    // The commands below follow the VDS6000 Programming Manual v1.0.4.
+    // Scales are discrete values with units, such as "1ms" and "500mv".
     println!("\n--- Horizontal Settings ---");
     let h_scale = instr.query(":HORIzontal:SCALe?").await?;
-    println!("Horizontal Scale: {} s/div", h_scale.trim());
+    println!("Horizontal Scale: {}/div", h_scale.trim());
 
-    // Set horizontal scale to 1ms/div
     println!("Setting horizontal scale to 1ms/div...");
-    instr.write(b":HORIzontal:SCALe 1E-3\n").await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
+    instr.write_string(":HORIzontal:SCALe 1ms").await?;
     let h_scale = instr.query(":HORIzontal:SCALe?").await?;
-    println!("New Horizontal Scale: {} s/div", h_scale.trim());
+    println!("New Horizontal Scale: {}/div", h_scale.trim());
 
-    // Configure Channel 1
     println!("\n--- Channel 1 Settings ---");
+    instr.write_string(":CH1:DISPlay ON").await?;
+    instr.write_string(":CH1:SCALe 1v").await?;
+    instr.write_string(":CH1:COUPling DC").await?;
 
-    // Turn on channel 1
-    instr.write(b":CH1:DISPlay ON\n").await?;
-
-    // Set vertical scale to 1V/div
-    instr.write(b":CH1:SCALe 1\n").await?;
-
-    // Set DC coupling
-    instr.write(b":CH1:COUPling DC\n").await?;
-
-    // Query channel settings
     let ch1_scale = instr.query(":CH1:SCALe?").await?;
     let ch1_coupling = instr.query(":CH1:COUPling?").await?;
-    let ch1_probe = instr.query(":CH1:PROBe?").await?;
-
-    println!("CH1 Scale: {} V/div", ch1_scale.trim());
+    let ch1_offset = instr.query(":CH1:OFFSet?").await?;
+    println!("CH1 Scale: {}/div", ch1_scale.trim());
     println!("CH1 Coupling: {}", ch1_coupling.trim());
-    println!("CH1 Probe: {}x", ch1_probe.trim());
+    println!("CH1 Offset: {} div", ch1_offset.trim());
 
-    // Configure trigger
+    // Edge trigger on CH1, rising, at the centre of the screen. The trigger
+    // level is in divisions.
     println!("\n--- Trigger Settings ---");
+    instr.write_string(":TRIGger:SINGle:MODE EDGE").await?;
+    instr
+        .write_string(":TRIGger:SINGle:EDGE:SOURce CH1")
+        .await?;
+    instr
+        .write_string(":TRIGger:SINGle:EDGE:SLOPe RISE")
+        .await?;
+    instr.write_string(":TRIGger:SINGle:EDGE:LEVel 0").await?;
 
-    // Set trigger source to CH1
-    instr.write(b":TRIGger:EDGe:SOURce CH1\n").await?;
-
-    // Set trigger level to 0V
-    instr.write(b":TRIGger:EDGe:LEVel 0\n").await?;
-
-    // Set trigger slope to rising
-    instr.write(b":TRIGger:EDGe:SLOPe RISE\n").await?;
-
-    let trig_source = instr.query(":TRIGger:EDGe:SOURce?").await?;
-    let trig_level = instr.query(":TRIGger:EDGe:LEVel?").await?;
-    let trig_slope = instr.query(":TRIGger:EDGe:SLOPe?").await?;
-
+    let trig_source = instr.query(":TRIGger:SINGle:EDGE:SOURce?").await?;
+    let trig_level = instr.query(":TRIGger:SINGle:EDGE:LEVel?").await?;
+    let trig_slope = instr.query(":TRIGger:SINGle:EDGE:SLOPe?").await?;
     println!("Trigger Source: {}", trig_source.trim());
-    println!("Trigger Level: {} V", trig_level.trim());
+    println!("Trigger Level: {} div", trig_level.trim());
     println!("Trigger Slope: {}", trig_slope.trim());
 
-    // Start acquisition
     println!("\n--- Acquisition ---");
     println!("Starting acquisition...");
-    instr.write(b":RUN\n").await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Wait for trigger and acquisition
-    println!("Waiting for trigger...");
+    instr.write_string(":RUN").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let status = instr.query(":TRIGger:STATUS?").await?;
+    println!("Trigger status: {}", status.trim());
 
-    // Take some measurements
+    // Measurements apply to the channel chosen with :MEASure:SOURce.
     println!("\n--- Measurements (Channel 1) ---");
-
-    // Enable measurements
+    instr.write_string(":MEASure:SOURce CH1").await?;
     let measurements = [
-        (":MEASure:FREQuency? CH1", "Frequency"),
-        (":MEASure:PERiod? CH1", "Period"),
-        (":MEASure:VMAX? CH1", "Vmax"),
-        (":MEASure:VMIN? CH1", "Vmin"),
-        (":MEASure:VPP? CH1", "Vpp"),
-        (":MEASure:VAVG? CH1", "Vavg"),
-        (":MEASure:VRMS? CH1", "Vrms"),
+        ("FREQuency", "Frequency", "Hz"),
+        ("PERiod", "Period", "s"),
+        ("VMAX", "Vmax", "V"),
+        ("VMIN", "Vmin", "V"),
+        ("VPP", "Vpp", "V"),
+        ("VAVG", "Vavg", "V"),
+        ("VRMS", "Vrms", "V"),
     ];
-
-    for (cmd, name) in measurements {
-        match instr.query(cmd).await {
-            Ok(value) => println!("{}: {}", name, value.trim()),
-            Err(e) => println!("{}: Error - {}", name, e),
+    for (item, name, unit) in measurements {
+        match instr.query(&format!(":MEASure:{item}?")).await {
+            Ok(value) => match parse_measurement(&value) {
+                Some(v) => println!("{name}: {v:.6e} {unit}"),
+                None => println!("{name}: (cannot be measured)"),
+            },
+            Err(e) => println!("{name}: Error - {e}"),
         }
     }
 
-    // Acquire waveform data
+    // :WAVeform:DATA? returns the displayed channels as one binary packet
+    // inside an IEEE 488.2 block: 16-bit samples plus scale information.
     println!("\n--- Waveform Data ---");
-
-    // Set waveform source
-    instr.write(b":WAVeform:SOURce CH1\n").await?;
-
-    // Set data format (ASCII for easier parsing)
-    instr.write(b":WAVeform:FORMat ASCii\n").await?;
-
-    // Get waveform preamble (contains scale info)
-    let preamble = instr.query(":WAVeform:PREamble?").await?;
-    println!("Waveform Preamble: {}", preamble.trim());
-
-    // Get a limited number of points for the example
-    instr.write(b":WAVeform:POINts 100\n").await?;
-
-    // Query waveform data
-    println!("\nAcquiring waveform data (100 points)...");
-    let waveform = instr.query(":WAVeform:DATA?").await?;
-
-    // Parse and display first few data points
-    let data_str = waveform.trim();
-    if data_str.starts_with('#') {
-        // TMC header format: #NXXXXXX where N is number of digits, X is byte count
-        if let Some(start) = data_str.find(|c: char| c != '#' && !c.is_ascii_digit()) {
-            let data_values: Vec<&str> = data_str[start..].split(',').collect();
-            println!("Received {} data points", data_values.len());
+    let data = instr.query_block(":WAVeform:DATA?").await?;
+    println!("Received a {}-byte packet", data.len());
+    match WaveformPacket::parse(&data) {
+        Ok(Some(wf)) => {
             println!(
-                "First 10 values: {:?}",
-                &data_values[..data_values.len().min(10)]
+                "Status: {}, resolution: {} bits",
+                wf.status_name(),
+                wf.resolution
             );
+            for trace in &wf.traces {
+                print!("CH{}: {} samples", trace.channel + 1, trace.samples.len());
+                match wf.volts(trace) {
+                    Some(volts) => {
+                        let first: Vec<_> =
+                            volts.iter().take(10).map(|v| format!("{v:.3}")).collect();
+                        println!(", first 10 in volts: {}", first.join(", "));
+                    }
+                    None => println!(
+                        ", first 10 ADC values: {:?}",
+                        &trace.samples[..10.min(trace.samples.len())]
+                    ),
+                }
+            }
         }
-    } else {
-        // Direct comma-separated values
-        let data_values: Vec<&str> = data_str.split(',').collect();
-        println!("Received {} data points", data_values.len());
-        if !data_values.is_empty() {
-            println!(
-                "First 10 values: {:?}",
-                &data_values[..data_values.len().min(10)]
-            );
-        }
+        Ok(None) => println!("No new waveform data"),
+        Err(e) => println!("Could not parse the waveform packet: {e}"),
     }
 
-    // Stop acquisition
     println!("\n--- Stopping Acquisition ---");
-    instr.write(b":STOP\n").await?;
+    instr.write_string(":STOP").await?;
     println!("Acquisition stopped.");
 
-    // Auto-scale (optional - useful for unknown signals)
-    // println!("\n--- Auto Scale ---");
-    // instr.write(b":AUTOSet\n").await?;
-    // tokio::time::sleep(Duration::from_secs(2)).await;
-    // println!("Auto-scale complete.");
+    // Auto-scale (optional - useful for unknown signals). Progress reaches
+    // 100 when it is done.
+    // instr.write_string(":AUToset").await?;
+    // while instr.query(":AUToset:PROGress?").await?.trim() != "100" {
+    //     tokio::time::sleep(Duration::from_millis(200)).await;
+    // }
 
     println!("\n=== Example Complete ===");
 
     Ok(())
 }
 
-/// Parse waveform data from OWON VDS6000
-///
-/// The waveform data format is:
-/// - ASCII: comma-separated values
-/// - Binary: TMC header (#NXXXXXX) followed by raw bytes
-#[allow(dead_code)]
-fn parse_waveform_data(data: &str) -> Vec<f64> {
-    let mut values = Vec::new();
-
-    // Check for TMC header
-    let data_str = if data.starts_with('#') {
-        // Skip TMC header: #N followed by N digits
-        if let Some(n) = data.chars().nth(1).and_then(|c| c.to_digit(10)) {
-            let header_len = 2 + n as usize;
-            if data.len() > header_len {
-                &data[header_len..]
-            } else {
-                data
-            }
-        } else {
-            data
-        }
-    } else {
-        data
-    };
-
-    // Parse comma-separated values
-    for value_str in data_str.split(',') {
-        if let Ok(v) = value_str.trim().parse::<f64>() {
-            values.push(v);
-        }
-    }
-
-    values
-}
-
 /// Example: Configure for 1kHz sine wave measurement
 #[allow(dead_code)]
 async fn configure_for_1khz_sine(instr: &Session) -> rvisa::Result<()> {
-    // Set timebase for ~2 cycles at 1kHz
-    instr.write(b":HORIzontal:SCALe 500E-6\n").await?; // 500us/div
+    // About 5 cycles at 1 kHz across the 10 divisions.
+    instr.write_string(":HORIzontal:SCALe 500us").await?;
 
-    // Configure channel 1 for typical 1Vpp signal
-    instr.write(b":CH1:SCALe 0.5\n").await?; // 500mV/div
-    instr.write(b":CH1:OFFSet 0\n").await?;
-    instr.write(b":CH1:COUPling AC\n").await?;
+    // Channel 1 for a typical 1 Vpp signal.
+    instr.write_string(":CH1:SCALe 500mv").await?;
+    instr.write_string(":CH1:OFFSet 0").await?;
+    instr.write_string(":CH1:COUPling AC").await?;
 
-    // Set trigger
-    instr.write(b":TRIGger:EDGe:SOURce CH1\n").await?;
-    instr.write(b":TRIGger:EDGe:LEVel 0\n").await?;
-    instr.write(b":TRIGger:EDGe:SLOPe RISE\n").await?;
-
-    Ok(())
-}
-
-/// Example: Read and save screenshot (if supported)
-#[allow(dead_code)]
-async fn save_screenshot(instr: &Session, filename: &str) -> rvisa::Result<()> {
-    // Note: Screenshot command may vary by firmware version
-    // This is a placeholder - check your specific device's commands
-    // The response is an IEEE 488.2 binary block containing a BMP.
-    // query_block reads the whole block and strips its header.
-    let payload = instr.query_block(":DISPlay:DATA? BMP").await?;
-
-    std::fs::write(filename, &payload)?;
-    println!("Saved {} bytes to {}", payload.len(), filename);
+    // Several commands can share one line, separated by ';'.
+    instr
+        .write_string(
+            ":TRIGger:SINGle:MODE EDGE;:TRIGger:SINGle:EDGE:SOURce CH1;\
+             :TRIGger:SINGle:EDGE:SLOPe RISE;:TRIGger:SINGle:EDGE:LEVel 0",
+        )
+        .await?;
 
     Ok(())
 }

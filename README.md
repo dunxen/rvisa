@@ -217,6 +217,11 @@ Basic example without TUI:
 cargo run --example owon_vds6000
 ```
 
+Both follow the VDS6000 Programming Manual (v1.0.4). `:WAVeform:DATA?`
+returns a binary packet in an IEEE 488.2 block: 16-bit little-endian samples
+for each displayed channel plus the scale and offset they were acquired
+with. `examples/owon/mod.rs` parses it and converts samples to volts.
+
 ## Architecture
 
 ```
@@ -241,6 +246,7 @@ rvisa/
 │   └── error.rs        # Error handling
 └── examples/
     ├── list_resources.rs    # Find instruments and query *IDN?
+    ├── owon/                # VDS6000 waveform packet parsing (shared)
     ├── owon_vds6000.rs      # Basic oscilloscope control
     └── owon_vds6000_plot.rs # TUI waveform display
 ```

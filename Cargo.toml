@@ -42,3 +42,16 @@ tokio = { version = "1", features = ["full", "test-util"] }
 proptest = "1"
 ratatui = "0.30"
 crossterm = "0.29"
+
+# Run the unit tests in the examples' shared OWON helpers with `cargo test`.
+[[example]]
+name = "owon_vds6000"
+test = true
+
+[[example]]
+name = "owon_vds6000_plot"
+test = true
+
+[[example]]
+name = "list_resources"
+required-features = ["tcpip"]
