@@ -48,7 +48,7 @@ impl Interface for UsbInterface {
             ResourceAddress::Usb(ref addr) => addr,
             _ => {
                 return Err(Error::new(StatusCode::ERROR_INV_RSRC_NAME)
-                    .with_context("Expected USB address"))
+                    .with_context("Expected USB address"));
             }
         };
 

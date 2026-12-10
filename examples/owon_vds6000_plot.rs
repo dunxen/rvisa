@@ -19,26 +19,22 @@
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
+    Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style, Stylize},
+    style::{Color, Style},
     symbols::Marker,
     text::{Line, Span},
     widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph},
-    Frame, Terminal,
 };
 use rvisa::prelude::*;
-use std::{
-    io::stdout,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::stdout, sync::Arc, time::Duration};
 
-/// OWON USB Vendor ID
-const OWON_VID: u16 = 0x5345;
+mod owon;
+use owon::{OWON_VID, WaveformPacket, parse_measurement, parse_scaled};
 
 /// Application state
 struct App {
@@ -72,21 +68,25 @@ struct Measurements {
 impl App {
     async fn new(instr: Arc<Session>) -> rvisa::Result<Self> {
         // Query device ID
-        let device_id = instr.query("*IDN?").await.unwrap_or_else(|_| "Unknown".into());
+        let device_id = instr
+            .query("*IDN?")
+            .await
+            .unwrap_or_else(|_| "Unknown".into());
 
-        // Get initial scales
+        // Get initial scales. The scope answers with units, like "200us"
+        // and "500mv".
         let time_scale = instr
             .query(":HORIzontal:SCALe?")
             .await
             .ok()
-            .and_then(|s| s.trim().parse().ok())
+            .and_then(|s| parse_scaled(&s, 's'))
             .unwrap_or(1e-3);
 
         let volt_scale = instr
             .query(":CH1:SCALe?")
             .await
             .ok()
-            .and_then(|s| s.trim().parse().ok())
+            .and_then(|s| parse_scaled(&s, 'v'))
             .unwrap_or(1.0);
 
         let mut app = Self {
@@ -109,32 +109,49 @@ impl App {
     async fn refresh_waveform(&mut self) {
         self.status = "Acquiring waveform...".into();
 
-        // Set waveform source and format
-        let _ = self.instr.write(b":WAVeform:SOURce CH1\n").await;
-        let _ = self.instr.write(b":WAVeform:FORMat BYTE\n").await;
-
-        // Get scales
-        if let Ok(ts) = self.instr.query(":HORIzontal:SCALe?").await {
-            self.time_scale = ts.trim().parse().unwrap_or(self.time_scale);
-        }
-        if let Ok(vs) = self.instr.query(":CH1:SCALe?").await {
-            self.volt_scale = vs.trim().parse().unwrap_or(self.volt_scale);
-        }
-
-        // Query waveform data as raw bytes (may contain binary data)
-        match self.instr.query_bytes(":WAVeform:DATA?", 64 * 1024).await {
-            Ok(data) => {
-                self.waveform = parse_waveform_bytes(&data, self.time_scale, self.volt_scale);
-                self.status = format!(
-                    "Acquired {} points. Time: {}/div, Volt: {}/div",
-                    self.waveform.len(),
-                    format_si(self.time_scale, "s"),
-                    format_si(self.volt_scale, "V")
-                );
-            }
+        // :WAVeform:DATA? returns every displayed channel in one binary
+        // packet, inside an IEEE 488.2 block (manual section 7).
+        let packet = match self.instr.query_block(":WAVeform:DATA?").await {
+            Ok(data) => WaveformPacket::parse(&data),
             Err(e) => {
-                self.status = format!("Error acquiring waveform: {}", e);
+                self.status = format!("Error acquiring waveform: {e}");
+                return;
             }
+        };
+        match packet {
+            Ok(Some(wf)) => {
+                if let Some(s) = wf.seconds_per_div {
+                    self.time_scale = s;
+                }
+                if let Some(v) = wf.volts_per_div[0] {
+                    self.volt_scale = v;
+                }
+                match wf.traces.iter().find(|t| t.channel == 0) {
+                    Some(trace) => {
+                        let volts = wf.volts(trace).unwrap_or_else(|| {
+                            // No scale information: plot in divisions.
+                            trace
+                                .samples
+                                .iter()
+                                .map(|&s| f64::from(s) / 6400.0)
+                                .collect()
+                        });
+                        self.waveform = to_points(&volts, wf.sample_interval, self.time_scale);
+                        self.status = format!(
+                            "Acquired {} points ({}, {}-bit). Time: {}/div, Volt: {}/div",
+                            self.waveform.len(),
+                            wf.status_name(),
+                            wf.resolution,
+                            format_si(self.time_scale, "s"),
+                            format_si(self.volt_scale, "V")
+                        );
+                    }
+                    None => self.status = "CH1 is not displayed".into(),
+                }
+            }
+            // Nothing new since the last read.
+            Ok(None) => {}
+            Err(e) => self.status = format!("Could not parse waveform: {e}"),
         }
 
         // Update measurements
@@ -142,106 +159,59 @@ impl App {
     }
 
     async fn refresh_measurements(&mut self) {
-        self.measurements.frequency = self
-            .instr
-            .query(":MEASure:FREQuency? CH1")
-            .await
-            .map(|s| format_measurement(&s, "Hz"))
-            .unwrap_or_else(|_| "---".into());
-
-        self.measurements.vpp = self
-            .instr
-            .query(":MEASure:VPP? CH1")
-            .await
-            .map(|s| format_measurement(&s, "V"))
-            .unwrap_or_else(|_| "---".into());
-
-        self.measurements.vmax = self
-            .instr
-            .query(":MEASure:VMAX? CH1")
-            .await
-            .map(|s| format_measurement(&s, "V"))
-            .unwrap_or_else(|_| "---".into());
-
-        self.measurements.vmin = self
-            .instr
-            .query(":MEASure:VMIN? CH1")
-            .await
-            .map(|s| format_measurement(&s, "V"))
-            .unwrap_or_else(|_| "---".into());
-
-        self.measurements.vrms = self
-            .instr
-            .query(":MEASure:VRMS? CH1")
-            .await
-            .map(|s| format_measurement(&s, "V"))
-            .unwrap_or_else(|_| "---".into());
+        // Measurements apply to the channel chosen with :MEASure:SOURce.
+        let _ = self.instr.write_string(":MEASure:SOURce CH1").await;
+        let measure = async |item: &str, unit: &str| -> String {
+            match self.instr.query(&format!(":MEASure:{item}?")).await {
+                Ok(s) => parse_measurement(&s)
+                    .map(|v| format_si(v, unit))
+                    .unwrap_or_else(|| "---".into()),
+                Err(_) => "---".into(),
+            }
+        };
+        let frequency = measure("FREQuency", "Hz").await;
+        let vpp = measure("VPP", "V").await;
+        let vmax = measure("VMAX", "V").await;
+        let vmin = measure("VMIN", "V").await;
+        let vrms = measure("VRMS", "V").await;
+        self.measurements = Measurements {
+            frequency,
+            vpp,
+            vmax,
+            vmin,
+            vrms,
+        };
     }
 
     async fn auto_scale(&mut self) {
         self.status = "Running auto-scale...".into();
-        let _ = self.instr.write(b":AUTOSet\n").await;
+        let _ = self.instr.write_string(":AUToset").await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         self.refresh_waveform().await;
     }
 
     async fn run_acquisition(&mut self) {
-        let _ = self.instr.write(b":RUN\n").await;
+        let _ = self.instr.write_string(":RUN").await;
         self.status = "Acquisition running".into();
     }
 
     async fn stop_acquisition(&mut self) {
-        let _ = self.instr.write(b":STOP\n").await;
+        let _ = self.instr.write_string(":STOP").await;
         self.status = "Acquisition stopped".into();
     }
 }
 
-/// Parse waveform bytes from OWON VDS6000.
-///
-/// The data format is:
-/// - TMC header: #N followed by N digits indicating byte count
-/// - Binary data: unsigned 8-bit samples (0-255), where 128 is center
-fn parse_waveform_bytes(data: &[u8], time_scale: f64, volt_scale: f64) -> Vec<(f64, f64)> {
-    if data.is_empty() {
-        return Vec::new();
-    }
-
-    // Skip TMC header if present: #NXXXXXX
-    let samples = if data.first() == Some(&b'#') {
-        if let Some(&n_byte) = data.get(1) {
-            let n = (n_byte as char).to_digit(10).unwrap_or(0) as usize;
-            let header_len = 2 + n;
-            if data.len() > header_len {
-                &data[header_len..]
-            } else {
-                data
-            }
-        } else {
-            data
-        }
-    } else {
-        data
-    };
-
-    // Convert bytes to voltage values
-    // OWON typically uses 8-bit samples where 128 is the center (0V reference)
-    // Full scale is typically 8 divisions
-    let center = 128.0;
-    let divisions = 8.0;
-    let volts_per_count = (volt_scale * divisions) / 256.0;
-
-    // Time axis: 10 divisions total
-    let total_time = time_scale * 10.0;
-    let n = samples.len().max(1) as f64;
-
-    samples
+/// Place samples on a time axis centred on the trigger. Uses the sample
+/// interval from the packet, or spreads the samples over the 10 divisions of
+/// the screen if it is missing.
+fn to_points(volts: &[f64], interval: Option<f64>, time_scale: f64) -> Vec<(f64, f64)> {
+    let n = volts.len().max(1) as f64;
+    let dt = interval.unwrap_or(time_scale * 10.0 / n);
+    let start = -dt * n / 2.0;
+    volts
         .iter()
         .enumerate()
-        .map(|(i, &sample)| {
-            let x = (i as f64 / n) * total_time - (total_time / 2.0);
-            let y = (sample as f64 - center) * volts_per_count;
-            (x, y)
-        })
+        .map(|(i, &v)| (start + i as f64 * dt, v))
         .collect()
 }
 
@@ -258,13 +228,6 @@ fn format_si(value: f64, unit: &str) -> String {
         (value * 1e12, "p")
     };
     format!("{:.2} {}{}", scaled, prefix, unit)
-}
-
-fn format_measurement(s: &str, unit: &str) -> String {
-    s.trim()
-        .parse::<f64>()
-        .map(|v| format_si(v, unit))
-        .unwrap_or_else(|_| s.trim().to_string())
 }
 
 fn ui(frame: &mut Frame, app: &App) {
@@ -336,20 +299,19 @@ fn render_chart(frame: &mut Frame, app: &App, area: Rect) {
     let y_min = y_min - y_range * 0.1;
     let y_max = y_max + y_range * 0.1;
 
-    let datasets = vec![Dataset::default()
-        .name("CH1")
-        .marker(Marker::Braille)
-        .graph_type(GraphType::Line)
-        .style(Style::default().fg(Color::Yellow))
-        .data(&app.waveform)];
+    let datasets = vec![
+        Dataset::default()
+            .name("CH1")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(Color::Yellow))
+            .data(&app.waveform),
+    ];
 
     let chart = Chart::new(datasets)
         .block(
             Block::default()
-                .title(format!(
-                    "CH1 Waveform ({} points)",
-                    app.waveform.len()
-                ))
+                .title(format!("CH1 Waveform ({} points)", app.waveform.len()))
                 .borders(Borders::ALL),
         )
         .x_axis(
@@ -426,8 +388,10 @@ async fn find_owon_device() -> rvisa::Result<Arc<Session>> {
         }
     }
 
-    Err(rvisa::Error::new(rvisa::types::StatusCode::ERROR_RSRC_NFOUND)
-        .with_context("No OWON device found"))
+    Err(
+        rvisa::Error::new(rvisa::types::StatusCode::ERROR_RSRC_NFOUND)
+            .with_context("No OWON device found"),
+    )
 }
 
 #[tokio::main]

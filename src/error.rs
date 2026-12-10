@@ -63,7 +63,12 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "VISA error {}: {}", self.code.raw(), self.code.description())?;
+        write!(
+            f,
+            "VISA error {}: {}",
+            self.code.raw(),
+            self.code.description()
+        )?;
         if let Some(ref ctx) = self.context {
             write!(f, " ({})", ctx)?;
         }
@@ -90,7 +95,9 @@ impl From<std::io::Error> for Error {
             ErrorKind::TimedOut => StatusCode::ERROR_TMO,
             ErrorKind::NotFound => StatusCode::ERROR_RSRC_NFOUND,
             ErrorKind::PermissionDenied => StatusCode::ERROR_NPERMISSION,
-            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => StatusCode::ERROR_CONN_LOST,
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+                StatusCode::ERROR_CONN_LOST
+            }
             ErrorKind::WouldBlock => StatusCode::ERROR_IN_PROGRESS,
             _ => StatusCode::ERROR_IO,
         };
@@ -98,8 +105,24 @@ impl From<std::io::Error> for Error {
     }
 }
 
-// Note: nusb::Error is an alias for std::io::Error, so it's covered
-// by the From<std::io::Error> implementation above.
+// Conversion from nusb errors (opening devices, claiming interfaces, ...).
+#[cfg(feature = "usb")]
+impl From<nusb::Error> for Error {
+    fn from(err: nusb::Error) -> Self {
+        use nusb::ErrorKind;
+        let code = match err.kind() {
+            ErrorKind::Disconnected => StatusCode::ERROR_CONN_LOST,
+            ErrorKind::Busy => StatusCode::ERROR_RSRC_BUSY,
+            ErrorKind::PermissionDenied => StatusCode::ERROR_NPERMISSION,
+            ErrorKind::NotFound => StatusCode::ERROR_RSRC_NFOUND,
+            ErrorKind::Unsupported => StatusCode::ERROR_NSUP_OPER,
+            _ => StatusCode::ERROR_IO,
+        };
+        Error::new(code)
+            .with_context(format!("USB error: {err}"))
+            .with_source(err)
+    }
+}
 
 // Conversion from nusb transfer errors
 #[cfg(feature = "usb")]
@@ -108,9 +131,11 @@ impl From<nusb::transfer::TransferError> for Error {
         use nusb::transfer::TransferError;
         let code = match err {
             TransferError::Cancelled => StatusCode::ERROR_ABORT,
-            TransferError::Stall => StatusCode::ERROR_IO,
             TransferError::Disconnected => StatusCode::ERROR_CONN_LOST,
-            TransferError::Unknown | TransferError::Fault => StatusCode::ERROR_IO,
+            TransferError::InvalidArgument => StatusCode::ERROR_INV_PARAMETER,
+            TransferError::Stall | TransferError::Fault | TransferError::Unknown(_) => {
+                StatusCode::ERROR_IO
+            }
         };
         Error::new(code).with_context(format!("USB transfer error: {}", err))
     }
@@ -118,8 +143,8 @@ impl From<nusb::transfer::TransferError> for Error {
 
 // Conversion from nusb active configuration error
 #[cfg(feature = "usb")]
-impl From<nusb::descriptors::ActiveConfigurationError> for Error {
-    fn from(err: nusb::descriptors::ActiveConfigurationError) -> Self {
+impl From<nusb::ActiveConfigurationError> for Error {
+    fn from(err: nusb::ActiveConfigurationError) -> Self {
         Error::new(StatusCode::ERROR_RSRC_NFOUND)
             .with_context(format!("USB configuration error: {}", err))
     }

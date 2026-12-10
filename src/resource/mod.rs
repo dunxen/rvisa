@@ -3,9 +3,9 @@
 //! This module provides parsing of VISA resource strings and types
 //! for representing resource addresses.
 
-pub mod types;
 pub mod parser;
 pub mod pattern;
+pub mod types;
 
 pub use parser::parse_resource_string;
 pub use pattern::VisaPattern;

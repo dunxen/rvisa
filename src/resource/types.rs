@@ -31,6 +31,19 @@ impl InterfaceType {
             Self::Pxi => "PXI",
         }
     }
+
+    /// The VISA interface type code (`VI_INTF_*`), as reported by the
+    /// `VI_ATTR_INTF_TYPE` attribute.
+    pub fn visa_code(&self) -> u16 {
+        match self {
+            Self::Gpib => 1,
+            Self::Vxi => 2,
+            Self::Serial => 4,
+            Self::Pxi => 5,
+            Self::TcpIp => 6,
+            Self::Usb => 7,
+        }
+    }
 }
 
 impl fmt::Display for InterfaceType {
@@ -93,7 +106,7 @@ pub struct UsbAddress {
 pub struct TcpIpAddress {
     /// Board number (default 0).
     pub board: u16,
-    /// Hostname or IP address.
+    /// Hostname or IP address. IPv6 addresses are stored without brackets.
     pub host: String,
     /// LAN device name (e.g., "inst0").
     pub lan_device_name: Option<String>,
@@ -119,8 +132,12 @@ pub struct GpibAddress {
 /// Parsed serial resource address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SerialAddress {
-    /// Port number.
+    /// Port number (`ASRL1` is COM1 on Windows and `/dev/ttyS0` elsewhere).
+    /// 0 when the port is given by name.
     pub board: u16,
+    /// The port's system name, for resource strings such as
+    /// `ASRL/dev/ttyUSB0::INSTR` or `ASRLCOM3::INSTR`.
+    pub port_name: Option<String>,
     /// Resource class.
     pub resource_class: ResourceClass,
 }
@@ -185,7 +202,13 @@ impl ResourceAddress {
                 s
             }
             Self::TcpIp(addr) => {
-                let mut s = format!("TCPIP{}::{}", addr.board, addr.host);
+                // IPv6 literals contain ':' and must be bracketed to keep the
+                // `::` separators unambiguous.
+                let mut s = if addr.host.contains(':') {
+                    format!("TCPIP{}::[{}]", addr.board, addr.host)
+                } else {
+                    format!("TCPIP{}::{}", addr.board, addr.host)
+                };
                 match addr.resource_class {
                     ResourceClass::Socket => {
                         if let Some(port) = addr.port {
@@ -209,9 +232,10 @@ impl ResourceAddress {
                 s.push_str("::INSTR");
                 s
             }
-            Self::Serial(addr) => {
-                format!("ASRL{}::INSTR", addr.board)
-            }
+            Self::Serial(addr) => match &addr.port_name {
+                Some(name) => format!("ASRL{name}::INSTR"),
+                None => format!("ASRL{}::INSTR", addr.board),
+            },
         }
     }
 }
@@ -219,5 +243,21 @@ impl ResourceAddress {
 impl fmt::Display for ResourceAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_resource_string())
+    }
+}
+
+impl SerialAddress {
+    /// The system name of the port to open: the explicit name if there is
+    /// one, otherwise `COM<board>` on Windows and `/dev/ttyS<board - 1>`
+    /// elsewhere.
+    pub fn system_port_name(&self) -> String {
+        if let Some(name) = &self.port_name {
+            return name.clone();
+        }
+        if cfg!(windows) {
+            format!("COM{}", self.board)
+        } else {
+            format!("/dev/ttyS{}", self.board.saturating_sub(1))
+        }
     }
 }

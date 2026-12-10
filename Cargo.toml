@@ -9,41 +9,48 @@ keywords = ["visa", "instrument", "test", "measurement", "usb", "usbtmc"]
 categories = ["hardware-support", "science"]
 
 [features]
-default = ["usb", "tcpip"]
+default = ["usb", "tcpip", "serial"]
 usb = ["dep:nusb"]
-tcpip = []
+tcpip = ["dep:socket2"]
 serial = ["dep:tokio-serial"]
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
-tokio-stream = "0.1"
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "macros"] }
 async-trait = "0.1"
-futures = "0.3"
 
 # Error handling
 thiserror = "2"
 
-# Parsing
-nom = "7"
+# Pattern matching for find_resources
 regex = "1"
 
 # USB support (pure Rust, async)
-nusb = { version = "0.1", optional = true }
-
-# Serial port support
-tokio-serial = { version = "5", optional = true }
-
-# Buffer management
-bytes = "1"
+nusb = { version = "0.2", optional = true }
+socket2 = { version = "0.6", optional = true }
+tokio-serial = { version = "5.5", optional = true, default-features = false }
 
 # Utilities
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Logging
 tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
-ratatui = "0.29"
-crossterm = "0.28"
+proptest = "1"
+ratatui = "0.30"
+crossterm = "0.29"
+
+# Run the unit tests in the examples' shared OWON helpers with `cargo test`.
+[[example]]
+name = "owon_vds6000"
+test = true
+
+[[example]]
+name = "owon_vds6000_plot"
+test = true
+
+[[example]]
+name = "list_resources"
+required-features = ["tcpip"]

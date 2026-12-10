@@ -13,8 +13,13 @@ pub const HEADER_SIZE: usize = 12;
 pub struct MsgInResponse {
     /// Payload bytes (header stripped).
     pub data: Vec<u8>,
-    /// End-of-message bit from bmTransferAttributes.
+    /// bTag echoed by the device; must match the request's.
+    pub btag: u8,
+    /// End-of-message bit from bmTransferAttributes (bit 0).
     pub eom: bool,
+    /// The transfer ended on the termination character, which is the last
+    /// data byte (bmTransferAttributes bit 1).
+    pub term_char: bool,
 }
 
 /// Build a DEV_DEP_MSG_OUT packet.
@@ -97,11 +102,30 @@ pub fn build_request_dev_dep_msg_in(
     packet
 }
 
-/// Parse a DEV_DEP_MSG_IN response.
-pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
+/// Header of a DEV_DEP_MSG_IN response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsgInHeader {
+    /// bTag echoed by the device.
+    pub btag: u8,
+    /// Number of message bytes that follow the header.
+    pub transfer_size: usize,
+    /// End-of-message bit (bmTransferAttributes bit 0).
+    pub eom: bool,
+    /// Ended on the termination character (bmTransferAttributes bit 1).
+    pub term_char: bool,
+}
+
+impl MsgInHeader {
+    /// Header plus data, without alignment padding.
+    pub fn message_len(&self) -> usize {
+        HEADER_SIZE + self.transfer_size
+    }
+}
+
+/// Parse the 12-byte header at the start of a DEV_DEP_MSG_IN response.
+pub fn parse_dev_dep_msg_in_header(data: &[u8]) -> Result<MsgInHeader> {
     if data.len() < HEADER_SIZE {
-        return Err(Error::new(StatusCode::ERROR_IO)
-            .with_context("response too short"));
+        return Err(Error::new(StatusCode::ERROR_IO).with_context("response too short"));
     }
 
     if data[0] != MsgId::DevDepMsgIn as u8 {
@@ -110,23 +134,30 @@ pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
     }
 
     let btag = data[1];
-    let btag_inverse = data[2];
-    if btag_inverse != !btag {
-        return Err(Error::new(StatusCode::ERROR_IO)
-            .with_context("bTag verification failed"));
+    if data[2] != !btag {
+        return Err(Error::new(StatusCode::ERROR_IO).with_context("bTag verification failed"));
     }
 
-    let transfer_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    let eom = (data[8] & 0x01) != 0;
+    Ok(MsgInHeader {
+        btag,
+        transfer_size: u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize,
+        eom: (data[8] & 0x01) != 0,
+        term_char: (data[8] & 0x02) != 0,
+    })
+}
 
-    if data.len() < HEADER_SIZE + transfer_size {
-        return Err(Error::new(StatusCode::ERROR_IO)
-            .with_context("response data truncated"));
+/// Parse a complete DEV_DEP_MSG_IN response.
+pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
+    let header = parse_dev_dep_msg_in_header(data)?;
+    if data.len() < header.message_len() {
+        return Err(Error::new(StatusCode::ERROR_IO).with_context("response data truncated"));
     }
 
     Ok(MsgInResponse {
-        data: data[HEADER_SIZE..HEADER_SIZE + transfer_size].to_vec(),
-        eom,
+        data: data[HEADER_SIZE..header.message_len()].to_vec(),
+        btag: header.btag,
+        eom: header.eom,
+        term_char: header.term_char,
     })
 }
 
@@ -198,5 +229,23 @@ mod tests {
         let resp = parse_dev_dep_msg_in(&packet).unwrap();
         assert_eq!(resp.data, b"xy");
         assert!(!resp.eom);
+    }
+
+    #[test]
+    fn test_parse_dev_dep_msg_in_term_char_and_btag() {
+        let mut packet = vec![0u8; HEADER_SIZE + 4];
+        packet[0] = MsgId::DevDepMsgIn as u8;
+        packet[1] = 42;
+        packet[2] = !42u8;
+        packet[4..8].copy_from_slice(&2u32.to_le_bytes());
+        packet[8] = 0x02;
+        packet[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(b"a\n");
+
+        let resp = parse_dev_dep_msg_in(&packet).unwrap();
+        assert_eq!(resp.btag, 42);
+        assert!(resp.term_char);
+        assert!(!resp.eom);
+        // Alignment padding after TransferSize bytes is not data.
+        assert_eq!(resp.data, b"a\n");
     }
 }
