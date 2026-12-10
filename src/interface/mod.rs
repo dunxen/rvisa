@@ -199,6 +199,14 @@ pub trait DeviceConnection: Send + Sync {
         Err(crate::attribute::not_supported(attr))
     }
 
+    /// Whether [`ReadStatus::End`] from [`read`](Self::read) marks the end of
+    /// a message sent by the device. A raw socket has no message boundaries
+    /// and reports END whenever the data received so far runs out, so it
+    /// returns `false`. Defaults to `true`.
+    fn reports_message_end(&self) -> bool {
+        true
+    }
+
     /// Whether [`read`](Self::read) can stop on a termination character.
     /// Defaults to `false`.
     fn supports_term_char(&self) -> bool {

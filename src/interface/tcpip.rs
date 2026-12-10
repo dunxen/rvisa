@@ -290,6 +290,10 @@ impl DeviceConnection for TcpSocketConnection {
         }
     }
 
+    fn reports_message_end(&self) -> bool {
+        false
+    }
+
     fn supports_term_char(&self) -> bool {
         true
     }
@@ -476,6 +480,13 @@ mod tests {
                         v.push(b'\n');
                         v
                     }
+                    b"SMALLBLOCK?\n" => b"#15he\nlo\n".to_vec(),
+                    b"BLOCK?\n" => {
+                        let mut v = b"#6300000".to_vec();
+                        v.extend((0..300_000u32).map(|i| (i % 251) as u8));
+                        v.push(b'\n');
+                        v
+                    }
                     _ => continue,
                 };
                 for part in answer.chunks(7000) {
@@ -507,6 +518,17 @@ mod tests {
         );
         let big = session.query("BIG?").await.unwrap();
         assert_eq!(big.len(), 300_001);
+        assert_eq!(
+            session.query("*IDN?").await.unwrap(),
+            "ACME,Scope,1234,1.0\n"
+        );
+        // A block that arrives in many segments, binary newlines and all.
+        for _ in 0..2 {
+            let block = session.query_block("BLOCK?").await.unwrap();
+            assert!(block.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+            assert_eq!(block.len(), 300_000);
+            assert_eq!(session.query_block("SMALLBLOCK?").await.unwrap(), b"he\nlo");
+        }
         assert_eq!(
             session.query("*IDN?").await.unwrap(),
             "ACME,Scope,1234,1.0\n"

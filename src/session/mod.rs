@@ -182,7 +182,7 @@ impl Io<'_> {
         let complete = outcome.status.is_complete();
         Ok(BlockRead {
             complete,
-            ended: complete && outcome.count < max,
+            ended: complete && outcome.count < max && self.conn.reports_message_end(),
         })
     }
 
@@ -203,6 +203,10 @@ impl Io<'_> {
     ///
     /// Each read asks for at most [`READ_CHUNK`] bytes, the same as the
     /// largest USBTMC transfer, so that one read is one transfer.
+    ///
+    /// On a connection whose END doesn't mark the end of a message (a raw
+    /// socket), only the block length says where the data ends, and the
+    /// response is over once the termination character has followed it.
     async fn read_block(&mut self) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut last = self.read_into(&mut buf, READ_CHUNK).await?;
@@ -243,11 +247,16 @@ impl Io<'_> {
             let want = (data_len - data.len()).min(READ_CHUNK);
             last = self.read_into(&mut data, want).await?;
         }
-        data.truncate(data_len);
+        let trailing = data.split_off(data_len);
 
         // Consume the rest of the response (the terminator) so the next read
         // starts at the next response.
-        if !last.complete {
+        let finished = if self.conn.reports_message_end() {
+            last.complete
+        } else {
+            trailing.contains(&self.attrs.term_char)
+        };
+        if !finished {
             let term_char = Some(self.attrs.term_char);
             let mut scratch = [0u8; 64];
             while !self
@@ -266,7 +275,8 @@ impl Io<'_> {
 struct BlockRead {
     /// The read reported END (or the termination character).
     complete: bool,
-    /// END arrived on a short read: the response is over.
+    /// END arrived on a short read from a connection that reports message
+    /// ends: the response is over.
     ended: bool,
 }
 
