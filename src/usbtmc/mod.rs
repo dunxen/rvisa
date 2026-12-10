@@ -42,6 +42,8 @@ use pipe::{BulkEndpoint, NusbPipe, Pipe, Recipient};
 
 /// Largest message chunk per DEV_DEP_MSG_OUT / REQUEST_DEV_DEP_MSG_IN.
 const MAX_TRANSFER_SIZE: usize = 64 * 1024;
+// Session::read_block relies on each of its reads being a single transfer.
+const _: () = assert!(crate::session::READ_CHUNK <= MAX_TRANSFER_SIZE);
 /// Upper bound on CHECK_*_STATUS polls before giving up.
 const STATUS_POLL_LIMIT: usize = 50;
 /// Delay between status polls.

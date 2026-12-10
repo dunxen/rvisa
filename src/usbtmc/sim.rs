@@ -49,6 +49,12 @@ pub(crate) struct SimState {
     pub split_header: bool,
     /// Send a zero-length packet before each response.
     pub leading_zlp: bool,
+    /// Set EOM on every DEV_DEP_MSG_IN, even when TransferSize cut the
+    /// message short (as the OWON VDS6000 series does).
+    pub eom_always: bool,
+    /// Keep unread output queued when a new command arrives, instead of
+    /// discarding it as IEEE 488.2 requires.
+    pub keep_unread_output: bool,
     /// CHECK_CLEAR_STATUS reports pending (with data to drain) this many times.
     pub clear_pending_polls: usize,
     /// Number of transfers the host cancelled.
@@ -84,6 +90,11 @@ impl SimState {
             .collect()
     }
 
+    /// Whether all the device's output has been read.
+    pub fn output_is_empty(&self) -> bool {
+        self.output.is_empty() && self.staged.is_empty()
+    }
+
     /// Respond to a REQUEST_DEV_DEP_MSG_IN.
     fn stage_response(&mut self, btag: u8, max: usize, term_char: Option<u8>) {
         if self.output.is_empty() {
@@ -103,7 +114,7 @@ impl SimState {
                 break;
             }
         }
-        let eom = self.output.is_empty();
+        let eom = self.eom_always || self.output.is_empty();
         let tag = self.wrong_btag.unwrap_or(btag);
         let mut msg = vec![0u8; HEADER_SIZE];
         msg[0] = MsgId::DevDepMsgIn as u8;
@@ -143,8 +154,12 @@ impl SimState {
                         data: message.clone(),
                     });
                     if let Some(answer) = (self.responder)(&message) {
-                        // A new command discards unread output (IEEE 488.2).
-                        self.output = answer.into();
+                        if self.keep_unread_output {
+                            self.output.extend(answer);
+                        } else {
+                            // A new command discards unread output (IEEE 488.2).
+                            self.output = answer.into();
+                        }
                     }
                 }
             }
@@ -272,6 +287,8 @@ impl SimPipe {
             wrong_btag: None,
             split_header: false,
             leading_zlp: false,
+            eom_always: false,
+            keep_unread_output: false,
             clear_pending_polls: 0,
             cancelled: 0,
             inbound: Vec::new(),

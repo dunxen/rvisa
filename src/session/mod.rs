@@ -36,8 +36,9 @@ use crate::types::{StatusCode, ViAttr};
 
 pub(crate) use lock::LockTable;
 
-/// Size of each read when collecting a whole response.
-const READ_CHUNK: usize = 64 * 1024;
+/// Size of each read when collecting a whole response. No larger than the
+/// USBTMC transfer size, so one read is one transfer (see `Io::read_block`).
+pub(crate) const READ_CHUNK: usize = 64 * 1024;
 
 /// Represents an open session to a VISA resource.
 ///
@@ -172,65 +173,81 @@ impl Io<'_> {
         }
     }
 
+    /// Read up to `max` bytes onto the end of `buf`.
+    async fn read_into(&mut self, buf: &mut Vec<u8>, max: usize) -> Result<BlockRead> {
+        let start = buf.len();
+        buf.resize(start + max, 0);
+        let outcome = self.read(&mut buf[start..], None).await?;
+        buf.truncate(start + outcome.count);
+        let complete = outcome.status.is_complete();
+        Ok(BlockRead {
+            complete,
+            ended: complete && outcome.count < max,
+        })
+    }
+
     /// Read an IEEE 488.2 arbitrary block and return its data.
     ///
     /// The termination character is ignored inside the block, since binary
     /// data can contain any byte. Whatever follows a definite-length block
     /// (normally the response terminator) is read and discarded.
+    ///
+    /// The first read asks for a whole chunk, so the header never needs a
+    /// small transfer of its own. END on a read that filled its whole buffer
+    /// doesn't end a definite-length block: some USBTMC devices (OWON VDS6000
+    /// series) set EOM on every DEV_DEP_MSG_IN transfer, even when the
+    /// request's TransferSize cut the message short and the rest is still
+    /// queued. USBTMC 1.0 only allows EOM on the transfer holding the
+    /// message's last byte, and a device that ends a message early sends a
+    /// short transfer, which still ends the block with an error.
+    ///
+    /// Each read asks for at most [`READ_CHUNK`] bytes, the same as the
+    /// largest USBTMC transfer, so that one read is one transfer.
     async fn read_block(&mut self) -> Result<Vec<u8>> {
-        // '#', the digit count, and up to 9 length digits.
-        let mut header = [0u8; 11];
-        let mut have = 0;
-        let mut needed = 2;
-        let mut complete;
+        let mut buf = Vec::new();
+        let mut last = self.read_into(&mut buf, READ_CHUNK).await?;
 
-        let data_len = loop {
-            let outcome = self.read(&mut header[have..needed], None).await?;
-            have += outcome.count;
-            complete = outcome.status.is_complete();
-            if have < needed {
-                if complete {
-                    return Err(block_error("response ended inside the block header"));
-                }
-                continue;
-            }
-            match ieee488::parse_block_header(&header[..have])? {
-                BlockHeader::Incomplete { needed: n } => {
-                    if complete {
+        let (header_len, data_len) = loop {
+            match ieee488::parse_block_header(&buf)? {
+                BlockHeader::Incomplete { .. } => {
+                    if last.ended {
                         return Err(block_error("response ended inside the block header"));
                     }
-                    needed = n;
+                    last = self.read_into(&mut buf, READ_CHUNK).await?;
                 }
-                BlockHeader::Definite { data_len, .. } => break data_len,
+                BlockHeader::Definite {
+                    header_len,
+                    data_len,
+                } => break (header_len, data_len),
                 BlockHeader::Indefinite => {
-                    if complete {
-                        return Ok(Vec::new());
+                    buf.drain(..BlockHeader::INDEFINITE_HEADER_LEN);
+                    if !last.complete {
+                        buf.extend(self.read_message(None).await?);
                     }
-                    let mut data = self.read_message(None).await?;
-                    if data.last() == Some(&b'\n') {
-                        data.pop();
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
                     }
-                    return Ok(data);
+                    return Ok(buf);
                 }
             }
         };
 
-        let mut data = vec![0u8; data_len];
-        let mut filled = 0;
-        while filled < data_len {
-            if complete {
+        let mut data = buf.split_off(header_len);
+        while data.len() < data_len {
+            if last.ended {
                 return Err(block_error(format!(
-                    "response ended after {filled} of {data_len} block bytes"
+                    "response ended after {} of {data_len} block bytes",
+                    data.len()
                 )));
             }
-            let outcome = self.read(&mut data[filled..], None).await?;
-            filled += outcome.count;
-            complete = outcome.status.is_complete();
+            let want = (data_len - data.len()).min(READ_CHUNK);
+            last = self.read_into(&mut data, want).await?;
         }
+        data.truncate(data_len);
 
         // Consume the rest of the response (the terminator) so the next read
         // starts at the next response.
-        if !complete {
+        if !last.complete {
             let term_char = Some(self.attrs.term_char);
             let mut scratch = [0u8; 64];
             while !self
@@ -243,6 +260,14 @@ impl Io<'_> {
 
         Ok(data)
     }
+}
+
+/// How a read inside an arbitrary block finished.
+struct BlockRead {
+    /// The read reported END (or the termination character).
+    complete: bool,
+    /// END arrived on a short read: the response is over.
+    ended: bool,
 }
 
 fn block_error(msg: impl std::fmt::Display) -> Error {

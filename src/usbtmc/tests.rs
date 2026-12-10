@@ -134,6 +134,46 @@ async fn split_headers_and_stray_zlps_are_handled() {
     assert_eq!(session.query("BIG?").await.unwrap().len(), 200_001);
 }
 
+/// Blocks from a device that sets EOM on every DEV_DEP_MSG_IN and keeps
+/// unread output queued, like the OWON VDS6000 series. Reading the header
+/// with a short transfer used to end the block after `#9`, leaving the rest
+/// queued to garble the next response.
+#[tokio::test]
+async fn blocks_from_a_device_that_sets_eom_on_every_transfer() {
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let small = vec![0xA5u8; 1024];
+    let (pipe, state) = {
+        let (big, small) = (big.clone(), small.clone());
+        SimPipe::new(move |cmd| {
+            let data = match cmd {
+                b"BIG?\n" => &big,
+                b"SMALL?\n" => &small,
+                _ => return None,
+            };
+            let mut msg = format!("#9{:09}", data.len()).into_bytes();
+            msg.extend_from_slice(data);
+            Some(msg)
+        })
+    };
+    {
+        let mut st = state.lock();
+        st.eom_always = true;
+        st.keep_unread_output = true;
+    }
+    let dev = Tmc::with_pipe(pipe, true).await;
+    let session = Session::new(SessionId::new(1), address(), Box::new(dev));
+
+    for cmd in ["BIG?", "BIG?", "SMALL?", "BIG?", "SMALL?", "SMALL?"] {
+        let expected = if cmd == "BIG?" { &big } else { &small };
+        assert!(
+            session.query_block(cmd).await.unwrap() == *expected,
+            "{cmd}"
+        );
+    }
+    // Nothing was left behind.
+    assert!(state.lock().output_is_empty());
+}
+
 #[tokio::test]
 async fn term_char_stops_the_transfer() {
     let (session, _) = session_with(|_| {}).await;
