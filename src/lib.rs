@@ -42,6 +42,7 @@
 #![warn(rust_2018_idioms)]
 
 pub mod error;
+pub mod ieee488;
 pub mod resource;
 pub mod types;
 
@@ -71,6 +72,7 @@ pub mod prelude {
 
     pub use crate::attribute::Timeout;
     pub use crate::error::{Error, Result};
+    pub use crate::interface::{ReadOutcome, ReadStatus};
     pub use crate::resource::types::{InterfaceType, ResourceAddress, ResourceClass};
     pub use crate::rm::DefaultRM;
     pub use crate::session::Session;

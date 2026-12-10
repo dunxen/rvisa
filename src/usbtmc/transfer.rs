@@ -13,8 +13,13 @@ pub const HEADER_SIZE: usize = 12;
 pub struct MsgInResponse {
     /// Payload bytes (header stripped).
     pub data: Vec<u8>,
-    /// End-of-message bit from bmTransferAttributes.
+    /// bTag echoed by the device; must match the request's.
+    pub btag: u8,
+    /// End-of-message bit from bmTransferAttributes (bit 0).
     pub eom: bool,
+    /// The transfer ended on the termination character, which is the last
+    /// data byte (bmTransferAttributes bit 1).
+    pub term_char: bool,
 }
 
 /// Build a DEV_DEP_MSG_OUT packet.
@@ -116,6 +121,7 @@ pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
 
     let transfer_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
     let eom = (data[8] & 0x01) != 0;
+    let term_char = (data[8] & 0x02) != 0;
 
     if data.len() < HEADER_SIZE + transfer_size {
         return Err(Error::new(StatusCode::ERROR_IO).with_context("response data truncated"));
@@ -123,7 +129,9 @@ pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
 
     Ok(MsgInResponse {
         data: data[HEADER_SIZE..HEADER_SIZE + transfer_size].to_vec(),
+        btag,
         eom,
+        term_char,
     })
 }
 
@@ -195,5 +203,23 @@ mod tests {
         let resp = parse_dev_dep_msg_in(&packet).unwrap();
         assert_eq!(resp.data, b"xy");
         assert!(!resp.eom);
+    }
+
+    #[test]
+    fn test_parse_dev_dep_msg_in_term_char_and_btag() {
+        let mut packet = vec![0u8; HEADER_SIZE + 4];
+        packet[0] = MsgId::DevDepMsgIn as u8;
+        packet[1] = 42;
+        packet[2] = !42u8;
+        packet[4..8].copy_from_slice(&2u32.to_le_bytes());
+        packet[8] = 0x02;
+        packet[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(b"a\n");
+
+        let resp = parse_dev_dep_msg_in(&packet).unwrap();
+        assert_eq!(resp.btag, 42);
+        assert!(resp.term_char);
+        assert!(!resp.eom);
+        // Alignment padding after TransferSize bytes is not data.
+        assert_eq!(resp.data, b"a\n");
     }
 }

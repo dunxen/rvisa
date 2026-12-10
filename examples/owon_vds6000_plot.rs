@@ -120,10 +120,12 @@ impl App {
             self.volt_scale = vs.trim().parse().unwrap_or(self.volt_scale);
         }
 
-        // Query waveform data as raw bytes (may contain binary data)
-        match self.instr.query_bytes(":WAVeform:DATA?", 64 * 1024).await {
+        // Query the whole waveform response as raw bytes. It is normally an
+        // IEEE 488.2 block (#<n><len><samples>); use the raw bytes if not.
+        match self.instr.query_bytes(":WAVeform:DATA?").await {
             Ok(data) => {
-                self.waveform = parse_waveform_bytes(&data, self.time_scale, self.volt_scale);
+                let samples = rvisa::ieee488::parse_block(&data).unwrap_or(&data);
+                self.waveform = parse_waveform_bytes(samples, self.time_scale, self.volt_scale);
                 self.status = format!(
                     "Acquired {} points. Time: {}/div, Volt: {}/div",
                     self.waveform.len(),
@@ -197,30 +199,12 @@ impl App {
 
 /// Parse waveform bytes from OWON VDS6000.
 ///
-/// The data format is:
-/// - TMC header: #N followed by N digits indicating byte count
-/// - Binary data: unsigned 8-bit samples (0-255), where 128 is center
-fn parse_waveform_bytes(data: &[u8], time_scale: f64, volt_scale: f64) -> Vec<(f64, f64)> {
-    if data.is_empty() {
+/// `samples` are unsigned 8-bit samples (0-255), where 128 is center, with
+/// the IEEE 488.2 block header already removed.
+fn parse_waveform_bytes(samples: &[u8], time_scale: f64, volt_scale: f64) -> Vec<(f64, f64)> {
+    if samples.is_empty() {
         return Vec::new();
     }
-
-    // Skip TMC header if present: #NXXXXXX
-    let samples = if data.first() == Some(&b'#') {
-        if let Some(&n_byte) = data.get(1) {
-            let n = (n_byte as char).to_digit(10).unwrap_or(0) as usize;
-            let header_len = 2 + n;
-            if data.len() > header_len {
-                &data[header_len..]
-            } else {
-                data
-            }
-        } else {
-            data
-        }
-    } else {
-        data
-    };
 
     // Convert bytes to voltage values
     // OWON typically uses 8-bit samples where 128 is the center (0V reference)

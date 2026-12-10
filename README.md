@@ -85,22 +85,43 @@ async fn main() -> rvisa::Result<()> {
 }
 ```
 
-### Reading Binary Data
+### Reading Responses
 
-For waveforms and other binary data:
+`query`, `read_string` and `read_bytes` always return the *whole* response,
+however long it is. A single `read` behaves like VISA's `viRead` and reports
+why it stopped:
 
 ```rust
-// Query raw bytes (e.g., waveform data)
-let data = instr.query_bytes(":WAVeform:DATA?", 64 * 1024).await?;
-
-// Parse TMC header if present (#NXXXXXX format)
-let samples = if data.first() == Some(&b'#') {
-    let n = (data[1] as char).to_digit(10).unwrap_or(0) as usize;
-    &data[2 + n..]
-} else {
-    &data[..]
-};
+let mut buf = [0u8; 256];
+let outcome = instr.read(&mut buf).await?;
+match outcome.status {
+    ReadStatus::End => {}      // the whole message has been read
+    ReadStatus::TermChar => {} // stopped at the termination character
+    ReadStatus::MaxCount => {} // buffer full: more is waiting, read again
+}
 ```
+
+A `Session` can be shared between tasks (`Arc<Session>`): each `query` holds
+the connection for its write and its read, so concurrent queries can't receive
+each other's answers.
+
+Commands sent with `write_string` and `query` get a newline appended; change
+this with `set_write_termination`. `write` sends bytes exactly as given.
+
+For TCP/IP `SOCKET` resources the termination character (`\n`) is enabled by
+default, because a raw socket has no other way to mark the end of a response.
+
+### Reading Binary Data
+
+Waveforms, screenshots and other binary data arrive as IEEE 488.2 blocks
+(`#<n><length><data>`). `query_block` reads the whole block and returns just
+the data, even if it contains newline bytes:
+
+```rust
+let samples: Vec<u8> = instr.query_block(":WAVeform:DATA?").await?;
+```
+
+For a response that is already in memory, use `rvisa::ieee488::parse_block`.
 
 ## Examples
 
@@ -138,7 +159,8 @@ rvisa/
 │   │   ├── transfer.rs # Bulk message building/parsing
 │   │   ├── btag.rs     # bTag generation (1-255)
 │   │   └── discovery.rs# USB device enumeration
-│   ├── interface/      # Abstract device interface
+│   ├── interface/      # Abstract device interface, TCP/IP transport
+│   ├── ieee488.rs      # IEEE 488.2 block parsing
 │   ├── attribute/      # VISA attributes
 │   ├── types/          # Status codes, types
 │   └── error.rs        # Error handling

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use nusb::transfer::RequestBuffer;
 
 use crate::error::{Error, Result};
-use crate::interface::DeviceConnection;
+use crate::interface::{DeviceConnection, ReadOutcome, ReadStatus};
 use crate::resource::types::UsbAddress;
 use crate::types::StatusCode;
 
@@ -90,9 +90,9 @@ impl TmcDevice {
         Ok(Capabilities::parse(&completion.data))
     }
 
-    async fn write_bulk(&mut self, data: &[u8]) -> Result<usize> {
+    async fn write_bulk(&mut self, data: &[u8], eom: bool) -> Result<usize> {
         let btag = self.btag.next();
-        let packet = transfer::build_dev_dep_msg_out(btag, data, true);
+        let packet = transfer::build_dev_dep_msg_out(btag, data, eom);
 
         let mut queue = self.interface.bulk_out_queue(self.bulk_out_ep);
         queue.submit(packet);
@@ -108,12 +108,15 @@ impl TmcDevice {
         Ok(data.len())
     }
 
-    async fn read_bulk(&mut self, max_len: usize, term_char: Option<u8>) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(max_len.min(self.max_transfer_size));
-        // Chunk request size by max_transfer_size so tiny/large max_len both work.
-        while out.len() < max_len {
-            let remaining = max_len - out.len();
-            let chunk = remaining.min(self.max_transfer_size);
+    /// Read into `buffer` with as many REQUEST_DEV_DEP_MSG_IN transfers as
+    /// needed, until EOM, the termination character, or a full buffer.
+    async fn read_bulk(&mut self, buffer: &mut [u8], term_char: Option<u8>) -> Result<ReadOutcome> {
+        // Only ask the device to stop on a TermChar if it said it can.
+        let term_char = term_char.filter(|_| self.supports_term_char());
+        let mut filled = 0;
+
+        while filled < buffer.len() {
+            let chunk = (buffer.len() - filled).min(self.max_transfer_size);
             let btag = self.btag.next();
             let request = transfer::build_request_dev_dep_msg_in(btag, chunk as u32, term_char);
 
@@ -135,15 +138,30 @@ impl TmcDevice {
             }
 
             let parsed = transfer::parse_dev_dep_msg_in(&in_completion.data)?;
-            let eom = parsed.eom;
-            out.extend_from_slice(&parsed.data);
+            if parsed.btag != btag {
+                // A response to an earlier request: the device and host are
+                // out of step, and this data belongs to another message.
+                return Err(TmcError::BTagMismatch {
+                    expected: btag,
+                    received: parsed.btag,
+                }
+                .into());
+            }
+            if parsed.data.len() > chunk {
+                return Err(TmcError::InvalidResponse.into());
+            }
+            buffer[filled..filled + parsed.data.len()].copy_from_slice(&parsed.data);
+            filled += parsed.data.len();
 
-            if eom {
-                break;
+            if parsed.term_char {
+                return Ok(ReadOutcome::new(filled, ReadStatus::TermChar));
+            }
+            if parsed.eom {
+                return Ok(ReadOutcome::new(filled, ReadStatus::End));
             }
         }
 
-        Ok(out)
+        Ok(ReadOutcome::new(filled, ReadStatus::MaxCount))
     }
 
     /// Clear the device.
@@ -346,28 +364,12 @@ impl std::fmt::Debug for TmcDevice {
 
 #[async_trait]
 impl DeviceConnection for TmcDevice {
-    async fn write(&mut self, data: &[u8]) -> Result<usize> {
-        self.write_bulk(data).await
+    async fn write(&mut self, data: &[u8], end: bool) -> Result<usize> {
+        self.write_bulk(data, end).await
     }
 
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        self.read_with_term_char(buffer, None).await
-    }
-
-    async fn read_with_term_char(
-        &mut self,
-        buffer: &mut [u8],
-        term_char: Option<u8>,
-    ) -> Result<usize> {
-        let data = self.read_bulk(buffer.len(), term_char).await?;
-        if data.len() > buffer.len() {
-            // read_bulk honors max_len so this shouldn't happen, but signal
-            // loudly rather than silently truncate if it ever does.
-            return Err(Error::new(StatusCode::ERROR_IO)
-                .with_context("buffer too small for device response"));
-        }
-        buffer[..data.len()].copy_from_slice(&data);
-        Ok(data.len())
+    async fn read(&mut self, buffer: &mut [u8], term_char: Option<u8>) -> Result<ReadOutcome> {
+        self.read_bulk(buffer, term_char).await
     }
 
     fn supports_term_char(&self) -> bool {

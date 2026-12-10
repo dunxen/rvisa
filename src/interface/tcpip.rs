@@ -8,10 +8,15 @@ use tokio::net::TcpStream;
 
 use crate::error::{Error, Result};
 use crate::resource::types::{InterfaceType, ResourceAddress, ResourceClass};
-use crate::session::Session;
+use crate::session::{Session, SessionAttributes};
 use crate::types::StatusCode;
 
-use super::{DeviceConnection, Interface, InterfaceCapabilities, SessionId};
+use super::{
+    DeviceConnection, Interface, InterfaceCapabilities, ReadOutcome, ReadStatus, SessionId,
+};
+
+/// How much to read from the socket at a time.
+const RECV_CHUNK: usize = 64 * 1024;
 
 /// TCP/IP Interface implementation.
 ///
@@ -89,7 +94,17 @@ impl Interface for TcpIpInterface {
             }
         };
 
-        Ok(Session::new(session_id, address, connection))
+        // A raw socket has no END indicator, so responses are delimited by
+        // the newline that SCPI instruments send. This differs from NI-VISA,
+        // where TermChar is off by default; turn it off with
+        // `Session::set_term_char(b'\n', false)`.
+        let attributes = SessionAttributes {
+            term_char_enabled: true,
+            ..SessionAttributes::default()
+        };
+        Ok(Session::with_attributes(
+            session_id, address, connection, attributes,
+        ))
     }
 
     fn name(&self) -> &'static str {
@@ -110,11 +125,17 @@ impl Interface for TcpIpInterface {
 /// Raw TCP socket connection.
 struct TcpSocketConnection {
     stream: TcpStream,
+    /// Received bytes not yet returned by `read`, from `recv_pos` on. A
+    /// socket read can return the start of the next response together with
+    /// the end of this one; those bytes wait here.
+    recv: Vec<u8>,
+    recv_pos: usize,
 }
 
 impl std::fmt::Debug for TcpSocketConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TcpSocketConnection")
+            .field("buffered", &(self.recv.len() - self.recv_pos))
             .finish_non_exhaustive()
     }
 }
@@ -141,25 +162,276 @@ impl TcpSocketConnection {
         // Disable Nagle's algorithm for lower latency
         stream.set_nodelay(true)?;
 
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            recv: Vec::new(),
+            recv_pos: 0,
+        })
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.recv[self.recv_pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.recv_pos += n;
+        if self.recv_pos == self.recv.len() {
+            self.recv.clear();
+            self.recv_pos = 0;
+        }
     }
 }
 
 #[async_trait]
 impl DeviceConnection for TcpSocketConnection {
-    async fn write(&mut self, data: &[u8]) -> Result<usize> {
-        let n = self.stream.write(data).await?;
+    async fn write(&mut self, data: &[u8], _end: bool) -> Result<usize> {
+        self.stream.write_all(data).await?;
         self.stream.flush().await?;
-        Ok(n)
+        Ok(data.len())
     }
 
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        let n = self.stream.read(buffer).await?;
-        Ok(n)
+    /// Without a termination character, a read returns what has arrived so
+    /// far (at least one byte), since a raw socket has no END indicator.
+    async fn read(&mut self, buffer: &mut [u8], term_char: Option<u8>) -> Result<ReadOutcome> {
+        if buffer.is_empty() {
+            return Ok(ReadOutcome::new(0, ReadStatus::MaxCount));
+        }
+        let mut filled = 0;
+
+        loop {
+            let available = self.buffered();
+            if !available.is_empty() {
+                let take = available.len().min(buffer.len() - filled);
+                let chunk = &available[..take];
+                if let Some(t) = term_char
+                    && let Some(i) = chunk.iter().position(|&b| b == t)
+                {
+                    buffer[filled..=filled + i].copy_from_slice(&chunk[..=i]);
+                    self.consume(i + 1);
+                    return Ok(ReadOutcome::new(filled + i + 1, ReadStatus::TermChar));
+                }
+                buffer[filled..filled + take].copy_from_slice(chunk);
+                self.consume(take);
+                filled += take;
+                if filled == buffer.len() {
+                    return Ok(ReadOutcome::new(filled, ReadStatus::MaxCount));
+                }
+                if term_char.is_none() {
+                    return Ok(ReadOutcome::new(filled, ReadStatus::End));
+                }
+            }
+
+            // Everything buffered has been consumed (consume() reset it).
+            self.recv.reserve(RECV_CHUNK);
+            if self.stream.read_buf(&mut self.recv).await? == 0 {
+                if filled > 0 {
+                    // The peer closed after a partial response: return it.
+                    return Ok(ReadOutcome::new(filled, ReadStatus::End));
+                }
+                return Err(Error::new(StatusCode::ERROR_CONN_LOST)
+                    .with_context("connection closed by the instrument"));
+            }
+        }
+    }
+
+    fn supports_term_char(&self) -> bool {
+        true
     }
 
     async fn close(&mut self) -> Result<()> {
         self.stream.shutdown().await?;
         Ok(())
+    }
+
+    /// Discard any response data that has arrived but not been read.
+    async fn clear(&mut self) -> Result<()> {
+        self.recv.clear();
+        self.recv_pos = 0;
+        let mut scratch = [0u8; 4096];
+        loop {
+            match self.stream.try_read(&mut scratch) {
+                Ok(0) => {
+                    return Err(Error::new(StatusCode::ERROR_CONN_LOST)
+                        .with_context("connection closed by the instrument"));
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// Connect to a local listener and return both ends.
+    async fn pair() -> (TcpSocketConnection, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (conn, accepted) = tokio::join!(
+            TcpSocketConnection::connect("127.0.0.1", port),
+            listener.accept()
+        );
+        (conn.unwrap(), accepted.unwrap().0)
+    }
+
+    async fn read_string(
+        conn: &mut TcpSocketConnection,
+        len: usize,
+        term: Option<u8>,
+    ) -> (String, ReadStatus) {
+        let mut buf = vec![0u8; len];
+        let outcome = conn.read(&mut buf, term).await.unwrap();
+        buf.truncate(outcome.count);
+        (String::from_utf8(buf).unwrap(), outcome.status)
+    }
+
+    #[tokio::test]
+    async fn term_char_read_spans_segments_and_keeps_the_rest() {
+        let (mut conn, mut server) = pair().await;
+        let reader = tokio::spawn(async move {
+            let first = read_string(&mut conn, 64, Some(b'\n')).await;
+            let second = read_string(&mut conn, 64, Some(b'\n')).await;
+            (first, second)
+        });
+        server.write_all(b"hel").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The end of the first response arrives with the whole second one.
+        server.write_all(b"lo\nworld\n").await.unwrap();
+
+        let (first, second) = reader.await.unwrap();
+        assert_eq!(first, ("hello\n".to_string(), ReadStatus::TermChar));
+        assert_eq!(second, ("world\n".to_string(), ReadStatus::TermChar));
+    }
+
+    #[tokio::test]
+    async fn small_buffer_reports_max_count() {
+        let (mut conn, mut server) = pair().await;
+        server.write_all(b"0123456789\n").await.unwrap();
+        assert_eq!(
+            read_string(&mut conn, 4, Some(b'\n')).await,
+            ("0123".to_string(), ReadStatus::MaxCount)
+        );
+        assert_eq!(
+            read_string(&mut conn, 64, Some(b'\n')).await,
+            ("456789\n".to_string(), ReadStatus::TermChar)
+        );
+    }
+
+    #[tokio::test]
+    async fn without_term_char_returns_what_has_arrived() {
+        let (mut conn, mut server) = pair().await;
+        server.write_all(b"abc").await.unwrap();
+        assert_eq!(
+            read_string(&mut conn, 64, None).await,
+            ("abc".to_string(), ReadStatus::End)
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_close_is_connection_lost() {
+        let (mut conn, mut server) = pair().await;
+        server.write_all(b"partial").await.unwrap();
+        drop(server);
+        assert_eq!(
+            read_string(&mut conn, 64, Some(b'\n')).await,
+            ("partial".to_string(), ReadStatus::End)
+        );
+        let err = conn.read(&mut [0u8; 8], Some(b'\n')).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_CONN_LOST);
+    }
+
+    #[tokio::test]
+    async fn large_writes_are_sent_whole() {
+        let (mut conn, mut server) = pair().await;
+        let data: Vec<u8> = (0..4_000_000u32).map(|i| i as u8).collect();
+        let expected = data.clone();
+        let reader = tokio::spawn(async move {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.unwrap();
+            received
+        });
+        assert_eq!(conn.write(&data, true).await.unwrap(), data.len());
+        conn.close().await.unwrap();
+        assert_eq!(reader.await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn clear_discards_pending_input() {
+        let (mut conn, mut server) = pair().await;
+        server.write_all(b"stale\nstale2\n").await.unwrap();
+        // Buffer part of it, leave the rest in the socket.
+        read_string(&mut conn, 2, Some(b'\n')).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        conn.clear().await.unwrap();
+        server.write_all(b"fresh\n").await.unwrap();
+        assert_eq!(
+            read_string(&mut conn, 64, Some(b'\n')).await,
+            ("fresh\n".to_string(), ReadStatus::TermChar)
+        );
+    }
+
+    /// A tiny SCPI-ish instrument: answers `*IDN?` and `BIG?`, line by line,
+    /// sending each answer in several segments.
+    async fn instrument(listener: TcpListener) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut pending = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            pending.extend_from_slice(&buf[..n]);
+            while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=i).collect();
+                let answer = match &line[..] {
+                    b"*IDN?\n" => b"ACME,Scope,1234,1.0\n".to_vec(),
+                    b"BIG?\n" => {
+                        let mut v = vec![b'7'; 300_000];
+                        v.push(b'\n');
+                        v
+                    }
+                    _ => continue,
+                };
+                for part in answer.chunks(7000) {
+                    stream.write_all(part).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_session_queries_whole_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(instrument(listener));
+
+        let address: ResourceAddress = format!("TCPIP0::127.0.0.1::{port}::SOCKET")
+            .parse()
+            .unwrap();
+        let session = TcpIpInterface::new()
+            .open_session(SessionId::new(1), address)
+            .await
+            .unwrap();
+
+        assert!(session.attributes().await.term_char_enabled);
+        assert_eq!(
+            session.query("*IDN?").await.unwrap(),
+            "ACME,Scope,1234,1.0\n"
+        );
+        let big = session.query("BIG?").await.unwrap();
+        assert_eq!(big.len(), 300_001);
+        assert_eq!(
+            session.query("*IDN?").await.unwrap(),
+            "ACME,Scope,1234,1.0\n"
+        );
+
+        session.close().await.unwrap();
+        server.await.unwrap();
     }
 }
