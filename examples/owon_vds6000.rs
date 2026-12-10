@@ -186,14 +186,20 @@ async fn main() -> rvisa::Result<()> {
         if let Some(start) = data_str.find(|c: char| c != '#' && !c.is_ascii_digit()) {
             let data_values: Vec<&str> = data_str[start..].split(',').collect();
             println!("Received {} data points", data_values.len());
-            println!("First 10 values: {:?}", &data_values[..data_values.len().min(10)]);
+            println!(
+                "First 10 values: {:?}",
+                &data_values[..data_values.len().min(10)]
+            );
         }
     } else {
         // Direct comma-separated values
         let data_values: Vec<&str> = data_str.split(',').collect();
         println!("Received {} data points", data_values.len());
         if !data_values.is_empty() {
-            println!("First 10 values: {:?}", &data_values[..data_values.len().min(10)]);
+            println!(
+                "First 10 values: {:?}",
+                &data_values[..data_values.len().min(10)]
+            );
         }
     }
 

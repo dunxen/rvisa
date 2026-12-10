@@ -1,8 +1,8 @@
 //! VISA pattern matching for viFindRsrc.
 
-use regex::Regex;
 use crate::error::{Error, Result};
 use crate::types::StatusCode;
+use regex::Regex;
 
 /// Compiled VISA pattern for matching resource strings.
 #[derive(Debug, Clone)]
@@ -34,9 +34,9 @@ impl VisaPattern {
     /// ```
     pub fn compile(pattern: &str) -> Result<Self> {
         let regex_str = Self::visa_to_regex(pattern)?;
-        let regex = Regex::new(&format!("(?i)^{}$", regex_str))
-            .map_err(|e| Error::new(StatusCode::ERROR_INV_EXPR)
-                .with_context(format!("invalid pattern: {}", e)))?;
+        let regex = Regex::new(&format!("(?i)^{}$", regex_str)).map_err(|e| {
+            Error::new(StatusCode::ERROR_INV_EXPR).with_context(format!("invalid pattern: {}", e))
+        })?;
 
         Ok(Self {
             original: pattern.to_string(),

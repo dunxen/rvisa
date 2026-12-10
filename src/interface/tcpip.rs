@@ -64,7 +64,7 @@ impl Interface for TcpIpInterface {
             ResourceAddress::TcpIp(ref addr) => addr,
             _ => {
                 return Err(Error::new(StatusCode::ERROR_INV_RSRC_NAME)
-                    .with_context("Expected TCP/IP address"))
+                    .with_context("Expected TCP/IP address"));
             }
         };
 
@@ -80,11 +80,12 @@ impl Interface for TcpIpInterface {
                 Box::new(conn)
             }
             _ => {
-                return Err(Error::new(StatusCode::ERROR_NSUP_OPER)
-                    .with_context(format!(
+                return Err(
+                    Error::new(StatusCode::ERROR_NSUP_OPER).with_context(format!(
                         "Resource class {:?} not supported for TCP/IP",
                         tcp_addr.resource_class
-                    )))
+                    )),
+                );
             }
         };
 
@@ -113,7 +114,8 @@ struct TcpSocketConnection {
 
 impl std::fmt::Debug for TcpSocketConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TcpSocketConnection").finish_non_exhaustive()
+        f.debug_struct("TcpSocketConnection")
+            .finish_non_exhaustive()
     }
 }
 

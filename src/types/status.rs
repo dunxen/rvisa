@@ -154,7 +154,12 @@ impl StatusCode {
 impl fmt::Debug for StatusCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_error() {
-            write!(f, "StatusCode(0x{:08X}, {})", self.0 as u32, self.description())
+            write!(
+                f,
+                "StatusCode(0x{:08X}, {})",
+                self.0 as u32,
+                self.description()
+            )
         } else {
             write!(f, "StatusCode(0x{:08X}, {})", self.0, self.description())
         }

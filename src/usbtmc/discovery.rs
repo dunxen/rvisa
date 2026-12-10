@@ -22,9 +22,7 @@ pub async fn discover_devices() -> Result<Vec<ResourceAddress>> {
 /// Find a specific device by address.
 pub fn find_device(address: &UsbAddress) -> Result<nusb::DeviceInfo> {
     for info in nusb::list_devices()? {
-        if info.vendor_id() == address.manufacturer_id
-            && info.product_id() == address.model_code
-        {
+        if info.vendor_id() == address.manufacturer_id && info.product_id() == address.model_code {
             // Check serial number if specified
             if !address.serial_number.is_empty()
                 && address.serial_number != "0"
@@ -37,11 +35,12 @@ pub fn find_device(address: &UsbAddress) -> Result<nusb::DeviceInfo> {
         }
     }
 
-    Err(Error::new(StatusCode::ERROR_RSRC_NFOUND)
-        .with_context(format!(
+    Err(
+        Error::new(StatusCode::ERROR_RSRC_NFOUND).with_context(format!(
             "USB device {:04X}:{:04X} not found",
             address.manufacturer_id, address.model_code
-        )))
+        )),
+    )
 }
 
 /// Check if a device is a USBTMC device and extract address info.
@@ -52,9 +51,7 @@ fn check_tmc_device(info: &nusb::DeviceInfo) -> Option<UsbAddress> {
 
     for interface in config.interfaces() {
         for alt in interface.alt_settings() {
-            if alt.class() == USB_CLASS_APPLICATION_SPECIFIC
-                && alt.subclass() == USBTMC_SUBCLASS
-            {
+            if alt.class() == USB_CLASS_APPLICATION_SPECIFIC && alt.subclass() == USBTMC_SUBCLASS {
                 return Some(UsbAddress {
                     board: 0,
                     manufacturer_id: info.vendor_id(),

@@ -1,12 +1,12 @@
 //! VISA resource string parser using nom.
 
 use nom::{
+    IResult,
     branch::alt,
     bytes::complete::{tag, tag_no_case, take_while, take_while1},
     character::complete::digit1,
     combinator::{map_res, opt, value},
     sequence::preceded,
-    IResult,
 };
 
 use super::types::*;
@@ -26,8 +26,9 @@ use crate::types::StatusCode;
 pub fn parse_resource_string(input: &str) -> Result<ResourceAddress> {
     let input = input.trim();
     if input.is_empty() {
-        return Err(Error::new(StatusCode::ERROR_INV_RSRC_NAME)
-            .with_context("empty resource string"));
+        return Err(
+            Error::new(StatusCode::ERROR_INV_RSRC_NAME).with_context("empty resource string")
+        );
     }
 
     // Try each interface parser in order

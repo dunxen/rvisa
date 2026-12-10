@@ -60,24 +60,21 @@ where
             // Immediate — give the op a single poll, then time out.
             match tokio::time::timeout(Duration::from_millis(1), fut).await {
                 Ok(r) => r,
-                Err(_) => Err(Error::new(StatusCode::ERROR_TMO)
-                    .with_context("I/O timed out (immediate)")),
+                Err(_) => {
+                    Err(Error::new(StatusCode::ERROR_TMO).with_context("I/O timed out (immediate)"))
+                }
             }
         }
         Some(d) => match tokio::time::timeout(d, fut).await {
             Ok(r) => r,
-            Err(_) => Err(Error::new(StatusCode::ERROR_TMO)
-                .with_context("I/O timed out")),
+            Err(_) => Err(Error::new(StatusCode::ERROR_TMO).with_context("I/O timed out")),
         },
     }
 }
 
 impl Session {
     /// Create a new session.
-    #[cfg_attr(
-        not(any(feature = "usb", feature = "tcpip")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(feature = "usb", feature = "tcpip")), allow(dead_code))]
     pub(crate) fn new(
         id: SessionId,
         address: ResourceAddress,

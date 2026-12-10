@@ -19,23 +19,19 @@
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
+    Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Style, Stylize},
     symbols::Marker,
     text::{Line, Span},
     widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph},
-    Frame, Terminal,
 };
 use rvisa::prelude::*;
-use std::{
-    io::stdout,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::stdout, sync::Arc, time::Duration};
 
 /// OWON USB Vendor ID
 const OWON_VID: u16 = 0x5345;
@@ -72,7 +68,10 @@ struct Measurements {
 impl App {
     async fn new(instr: Arc<Session>) -> rvisa::Result<Self> {
         // Query device ID
-        let device_id = instr.query("*IDN?").await.unwrap_or_else(|_| "Unknown".into());
+        let device_id = instr
+            .query("*IDN?")
+            .await
+            .unwrap_or_else(|_| "Unknown".into());
 
         // Get initial scales
         let time_scale = instr
@@ -336,20 +335,19 @@ fn render_chart(frame: &mut Frame, app: &App, area: Rect) {
     let y_min = y_min - y_range * 0.1;
     let y_max = y_max + y_range * 0.1;
 
-    let datasets = vec![Dataset::default()
-        .name("CH1")
-        .marker(Marker::Braille)
-        .graph_type(GraphType::Line)
-        .style(Style::default().fg(Color::Yellow))
-        .data(&app.waveform)];
+    let datasets = vec![
+        Dataset::default()
+            .name("CH1")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(Color::Yellow))
+            .data(&app.waveform),
+    ];
 
     let chart = Chart::new(datasets)
         .block(
             Block::default()
-                .title(format!(
-                    "CH1 Waveform ({} points)",
-                    app.waveform.len()
-                ))
+                .title(format!("CH1 Waveform ({} points)", app.waveform.len()))
                 .borders(Borders::ALL),
         )
         .x_axis(
@@ -426,8 +424,10 @@ async fn find_owon_device() -> rvisa::Result<Arc<Session>> {
         }
     }
 
-    Err(rvisa::Error::new(rvisa::types::StatusCode::ERROR_RSRC_NFOUND)
-        .with_context("No OWON device found"))
+    Err(
+        rvisa::Error::new(rvisa::types::StatusCode::ERROR_RSRC_NFOUND)
+            .with_context("No OWON device found"),
+    )
 }
 
 #[tokio::main]

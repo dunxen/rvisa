@@ -63,7 +63,12 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "VISA error {}: {}", self.code.raw(), self.code.description())?;
+        write!(
+            f,
+            "VISA error {}: {}",
+            self.code.raw(),
+            self.code.description()
+        )?;
         if let Some(ref ctx) = self.context {
             write!(f, " ({})", ctx)?;
         }
@@ -90,7 +95,9 @@ impl From<std::io::Error> for Error {
             ErrorKind::TimedOut => StatusCode::ERROR_TMO,
             ErrorKind::NotFound => StatusCode::ERROR_RSRC_NFOUND,
             ErrorKind::PermissionDenied => StatusCode::ERROR_NPERMISSION,
-            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => StatusCode::ERROR_CONN_LOST,
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+                StatusCode::ERROR_CONN_LOST
+            }
             ErrorKind::WouldBlock => StatusCode::ERROR_IN_PROGRESS,
             _ => StatusCode::ERROR_IO,
         };

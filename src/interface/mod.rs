@@ -132,15 +132,13 @@ pub trait DeviceConnection: Send + Sync {
     async fn trigger(&mut self) -> Result<()> {
         use crate::error::Error;
         use crate::types::StatusCode;
-        Err(Error::new(StatusCode::ERROR_NSUP_OPER)
-            .with_context("trigger not supported"))
+        Err(Error::new(StatusCode::ERROR_NSUP_OPER).with_context("trigger not supported"))
     }
 
     /// Read the status byte (for IEEE 488.2 devices).
     async fn read_stb(&mut self) -> Result<u8> {
         use crate::error::Error;
         use crate::types::StatusCode;
-        Err(Error::new(StatusCode::ERROR_NSUP_OPER)
-            .with_context("read_stb not supported"))
+        Err(Error::new(StatusCode::ERROR_NSUP_OPER).with_context("read_stb not supported"))
     }
 }

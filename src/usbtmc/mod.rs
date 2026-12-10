@@ -3,11 +3,11 @@
 //! This module implements the USBTMC and USB488 protocols for communicating
 //! with test and measurement instruments over USB.
 
+pub mod btag;
 pub mod constants;
 pub mod discovery;
-pub mod transfer;
-pub mod btag;
 pub mod error;
+pub mod transfer;
 
 use async_trait::async_trait;
 use nusb::transfer::RequestBuffer;
@@ -74,14 +74,17 @@ impl TmcDevice {
     }
 
     async fn get_capabilities(&self) -> Result<Capabilities> {
-        let completion = self.interface.control_in(nusb::transfer::ControlIn {
-            control_type: nusb::transfer::ControlType::Class,
-            recipient: nusb::transfer::Recipient::Interface,
-            request: ControlRequest::GetCapabilities as u8,
-            value: 0,
-            index: self.interface.interface_number() as u16,
-            length: 24,
-        }).await;
+        let completion = self
+            .interface
+            .control_in(nusb::transfer::ControlIn {
+                control_type: nusb::transfer::ControlType::Class,
+                recipient: nusb::transfer::Recipient::Interface,
+                request: ControlRequest::GetCapabilities as u8,
+                value: 0,
+                index: self.interface.interface_number() as u16,
+                length: 24,
+            })
+            .await;
 
         completion.status?;
         Ok(Capabilities::parse(&completion.data))
@@ -145,25 +148,31 @@ impl TmcDevice {
 
     /// Clear the device.
     pub async fn clear(&mut self) -> Result<()> {
-        let completion = self.interface.control_in(nusb::transfer::ControlIn {
-            control_type: nusb::transfer::ControlType::Class,
-            recipient: nusb::transfer::Recipient::Interface,
-            request: ControlRequest::InitiateClear as u8,
-            value: 0,
-            index: self.interface.interface_number() as u16,
-            length: 1,
-        }).await;
+        let completion = self
+            .interface
+            .control_in(nusb::transfer::ControlIn {
+                control_type: nusb::transfer::ControlType::Class,
+                recipient: nusb::transfer::Recipient::Interface,
+                request: ControlRequest::InitiateClear as u8,
+                value: 0,
+                index: self.interface.interface_number() as u16,
+                length: 1,
+            })
+            .await;
         completion.status?;
 
         for _ in 0..ABORT_POLL_LIMIT {
-            let check = self.interface.control_in(nusb::transfer::ControlIn {
-                control_type: nusb::transfer::ControlType::Class,
-                recipient: nusb::transfer::Recipient::Interface,
-                request: ControlRequest::CheckClearStatus as u8,
-                value: 0,
-                index: self.interface.interface_number() as u16,
-                length: 2,
-            }).await;
+            let check = self
+                .interface
+                .control_in(nusb::transfer::ControlIn {
+                    control_type: nusb::transfer::ControlType::Class,
+                    recipient: nusb::transfer::Recipient::Interface,
+                    request: ControlRequest::CheckClearStatus as u8,
+                    value: 0,
+                    index: self.interface.interface_number() as u16,
+                    length: 2,
+                })
+                .await;
             check.status?;
 
             match check.data.first().copied() {
@@ -207,14 +216,17 @@ impl TmcDevice {
         btag: u8,
         endpoint: u8,
     ) -> Result<()> {
-        let initiate_resp = self.interface.control_in(nusb::transfer::ControlIn {
-            control_type: nusb::transfer::ControlType::Class,
-            recipient: nusb::transfer::Recipient::Endpoint,
-            request: initiate as u8,
-            value: btag as u16,
-            index: endpoint as u16,
-            length: 2,
-        }).await;
+        let initiate_resp = self
+            .interface
+            .control_in(nusb::transfer::ControlIn {
+                control_type: nusb::transfer::ControlType::Class,
+                recipient: nusb::transfer::Recipient::Endpoint,
+                request: initiate as u8,
+                value: btag as u16,
+                index: endpoint as u16,
+                length: 2,
+            })
+            .await;
         // If the device already reports no transfer in progress, the endpoint
         // is already clean — treat as success rather than an error.
         if let Err(err) = initiate_resp.status {
@@ -227,14 +239,17 @@ impl TmcDevice {
         }
 
         for _ in 0..ABORT_POLL_LIMIT {
-            let status = self.interface.control_in(nusb::transfer::ControlIn {
-                control_type: nusb::transfer::ControlType::Class,
-                recipient: nusb::transfer::Recipient::Endpoint,
-                request: check as u8,
-                value: 0,
-                index: endpoint as u16,
-                length: 8,
-            }).await;
+            let status = self
+                .interface
+                .control_in(nusb::transfer::ControlIn {
+                    control_type: nusb::transfer::ControlType::Class,
+                    recipient: nusb::transfer::Recipient::Endpoint,
+                    request: check as u8,
+                    value: 0,
+                    index: endpoint as u16,
+                    length: 8,
+                })
+                .await;
             status.status?;
 
             match status.data.first().copied() {
@@ -294,19 +309,23 @@ impl TmcDevice {
         // mode: bTag in wValue, response contains STB in byte 2.
         let btag = self.btag.next() & 0x7F; // USB488 requires bTag in 2..=127
         let btag = if btag < 2 { 2 } else { btag };
-        let completion = self.interface.control_in(nusb::transfer::ControlIn {
-            control_type: nusb::transfer::ControlType::Class,
-            recipient: nusb::transfer::Recipient::Interface,
-            request: ControlRequest::ReadStatusByte as u8,
-            value: btag as u16,
-            index: self.interface.interface_number() as u16,
-            length: 3,
-        }).await;
+        let completion = self
+            .interface
+            .control_in(nusb::transfer::ControlIn {
+                control_type: nusb::transfer::ControlType::Class,
+                recipient: nusb::transfer::Recipient::Interface,
+                request: ControlRequest::ReadStatusByte as u8,
+                value: btag as u16,
+                index: self.interface.interface_number() as u16,
+                length: 3,
+            })
+            .await;
         completion.status?;
 
         if completion.data.len() < 3 {
-            return Err(Error::new(StatusCode::ERROR_IO)
-                .with_context("short READ_STATUS_BYTE response"));
+            return Err(
+                Error::new(StatusCode::ERROR_IO).with_context("short READ_STATUS_BYTE response")
+            );
         }
         if completion.data[0] != TmcStatus::Success as u8 {
             return Err(Error::new(StatusCode::ERROR_IO)
@@ -376,14 +395,10 @@ impl DeviceConnection for TmcDevice {
 }
 
 /// Find the USBTMC interface and endpoints in the device configuration.
-fn find_tmc_interface(
-    config: &nusb::descriptors::Configuration<'_>,
-) -> Result<(u8, u8, u8)> {
+fn find_tmc_interface(config: &nusb::descriptors::Configuration<'_>) -> Result<(u8, u8, u8)> {
     for interface in config.interfaces() {
         for alt in interface.alt_settings() {
-            if alt.class() == USB_CLASS_APPLICATION_SPECIFIC
-                && alt.subclass() == USBTMC_SUBCLASS
-            {
+            if alt.class() == USB_CLASS_APPLICATION_SPECIFIC && alt.subclass() == USBTMC_SUBCLASS {
                 let mut bulk_out = None;
                 let mut bulk_in = None;
 

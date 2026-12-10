@@ -100,8 +100,7 @@ pub fn build_request_dev_dep_msg_in(
 /// Parse a DEV_DEP_MSG_IN response.
 pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
     if data.len() < HEADER_SIZE {
-        return Err(Error::new(StatusCode::ERROR_IO)
-            .with_context("response too short"));
+        return Err(Error::new(StatusCode::ERROR_IO).with_context("response too short"));
     }
 
     if data[0] != MsgId::DevDepMsgIn as u8 {
@@ -112,16 +111,14 @@ pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
     let btag = data[1];
     let btag_inverse = data[2];
     if btag_inverse != !btag {
-        return Err(Error::new(StatusCode::ERROR_IO)
-            .with_context("bTag verification failed"));
+        return Err(Error::new(StatusCode::ERROR_IO).with_context("bTag verification failed"));
     }
 
     let transfer_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
     let eom = (data[8] & 0x01) != 0;
 
     if data.len() < HEADER_SIZE + transfer_size {
-        return Err(Error::new(StatusCode::ERROR_IO)
-            .with_context("response data truncated"));
+        return Err(Error::new(StatusCode::ERROR_IO).with_context("response data truncated"));
     }
 
     Ok(MsgInResponse {

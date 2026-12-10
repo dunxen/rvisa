@@ -42,23 +42,23 @@
 #![warn(rust_2018_idioms)]
 
 pub mod error;
-pub mod types;
 pub mod resource;
+pub mod types;
 
 #[cfg(feature = "usb")]
 pub mod usbtmc;
 
+pub mod attribute;
 pub mod interface;
 pub mod rm;
 pub mod session;
-pub mod attribute;
 
 // Re-export commonly used items
 pub use error::{Error, Result};
-pub use types::{StatusCode, ViSession, ViAccessMode};
 pub use resource::types::{InterfaceType, ResourceAddress, ResourceClass};
 pub use rm::DefaultRM;
 pub use session::Session;
+pub use types::{StatusCode, ViAccessMode, ViSession};
 
 pub mod prelude {
     //! The rvisa prelude.
@@ -69,10 +69,10 @@ pub mod prelude {
     //! use rvisa::prelude::*;
     //! ```
 
+    pub use crate::attribute::Timeout;
     pub use crate::error::{Error, Result};
-    pub use crate::types::{StatusCode, ViSession, ViAccessMode};
     pub use crate::resource::types::{InterfaceType, ResourceAddress, ResourceClass};
     pub use crate::rm::DefaultRM;
     pub use crate::session::Session;
-    pub use crate::attribute::Timeout;
+    pub use crate::types::{StatusCode, ViAccessMode, ViSession};
 }

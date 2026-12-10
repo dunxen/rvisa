@@ -4,17 +4,17 @@
 //! It manages interface registration, session tracking, and resource discovery.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::interface::{Interface, SessionId};
+use crate::resource::parse_resource_string;
 use crate::resource::pattern::VisaPattern;
 use crate::resource::types::{InterfaceType, ResourceAddress};
-use crate::resource::parse_resource_string;
 use crate::session::Session;
 use crate::types::StatusCode;
 
@@ -82,7 +82,10 @@ impl DefaultRM {
     }
 
     /// Unregister an interface.
-    pub fn unregister_interface(&self, interface_type: InterfaceType) -> Option<Arc<dyn Interface>> {
+    pub fn unregister_interface(
+        &self,
+        interface_type: InterfaceType,
+    ) -> Option<Arc<dyn Interface>> {
         let mut interfaces = self.interfaces.write();
         interfaces.remove(&interface_type)
     }
@@ -107,12 +110,10 @@ impl DefaultRM {
 
         // Find the appropriate interface
         let interface_type = address.interface_type();
-        let interface = self
-            .get_interface(interface_type)
-            .ok_or_else(|| {
-                Error::new(StatusCode::ERROR_RSRC_NFOUND)
-                    .with_context(format!("no interface registered for {:?}", interface_type))
-            })?;
+        let interface = self.get_interface(interface_type).ok_or_else(|| {
+            Error::new(StatusCode::ERROR_RSRC_NFOUND)
+                .with_context(format!("no interface registered for {:?}", interface_type))
+        })?;
 
         // Generate a new session ID
         let session_id = SessionId::new(self.session_counter.fetch_add(1, Ordering::SeqCst));
