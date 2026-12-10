@@ -8,8 +8,8 @@ A pure Rust implementation of the VISA (Virtual Instrument Software Architecture
 - **Async-first** - Built on Tokio for efficient async I/O
 - **USB TMC** - Full USB Test & Measurement Class support via `nusb`, including USB488 trigger/status-byte and termination-character reads
 - **Resource discovery** - Automatic detection of connected USB instruments (network discovery not yet implemented)
-- **VISA resource strings** - Standard parsing (`USB0::0x1234::0x5678::SERIAL::INSTR`)
-- **Pattern matching** - Find resources with glob patterns (`USB?*::INSTR`)
+- **VISA resource strings** - Strict parsing of USB, TCPIP (including bracketed IPv6 hosts), GPIB and ASRL resource strings (`USB0::0x1234::0x5678::SERIAL::INSTR`)
+- **Pattern matching** - Find resources with VISA search expressions (`USB?*::INSTR`, `(USB|GPIB)[0-9]+::?*`)
 
 ## Supported Interfaces
 

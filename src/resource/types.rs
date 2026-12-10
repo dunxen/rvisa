@@ -93,7 +93,7 @@ pub struct UsbAddress {
 pub struct TcpIpAddress {
     /// Board number (default 0).
     pub board: u16,
-    /// Hostname or IP address.
+    /// Hostname or IP address. IPv6 addresses are stored without brackets.
     pub host: String,
     /// LAN device name (e.g., "inst0").
     pub lan_device_name: Option<String>,
@@ -185,7 +185,13 @@ impl ResourceAddress {
                 s
             }
             Self::TcpIp(addr) => {
-                let mut s = format!("TCPIP{}::{}", addr.board, addr.host);
+                // IPv6 literals contain ':' and must be bracketed to keep the
+                // `::` separators unambiguous.
+                let mut s = if addr.host.contains(':') {
+                    format!("TCPIP{}::[{}]", addr.board, addr.host)
+                } else {
+                    format!("TCPIP{}::{}", addr.board, addr.host)
+                };
                 match addr.resource_class {
                     ResourceClass::Socket => {
                         if let Some(port) = addr.port {

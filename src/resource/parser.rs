@@ -1,19 +1,31 @@
-//! VISA resource string parser using nom.
+//! VISA resource string parser.
+//!
+//! A resource string is a sequence of components separated by `::`. The first
+//! component names the interface type and board (`USB0`, `TCPIP`, `GPIB1`, ...);
+//! the rest depend on the interface type. Parsing is strict: every component
+//! must be valid and the whole string must be consumed, so a typo is reported
+//! rather than silently ignored.
 
-use nom::{
-    IResult,
-    branch::alt,
-    bytes::complete::{tag, tag_no_case, take_while, take_while1},
-    character::complete::digit1,
-    combinator::{map_res, opt, value},
-    sequence::preceded,
-};
+use std::net::Ipv6Addr;
 
 use super::types::*;
 use crate::error::{Error, Result};
 use crate::types::StatusCode;
 
 /// Parse a VISA resource string.
+///
+/// Interface prefixes and resource classes are case-insensitive. Leading and
+/// trailing whitespace is ignored.
+///
+/// Supported forms:
+///
+/// - `USB[board]::manufacturer_id::model_code::serial_number[::interface_number][::INSTR|RAW]`
+/// - `TCPIP[board]::host[::lan_device_name][::INSTR]`
+/// - `TCPIP[board]::host::port::SOCKET`
+/// - `GPIB[board]::primary_address[::secondary_address][::INSTR]`
+/// - `ASRL[board][::INSTR]`
+///
+/// IPv6 hosts are written in brackets, e.g. `TCPIP0::[fe80::1]::INSTR`.
 ///
 /// # Examples
 ///
@@ -22,6 +34,9 @@ use crate::types::StatusCode;
 ///
 /// let addr = parse_resource_string("USB0::0x1234::0x5678::SERIAL::INSTR").unwrap();
 /// assert_eq!(addr.interface_type(), rvisa::InterfaceType::Usb);
+///
+/// // Trailing input is an error rather than being ignored.
+/// assert!(parse_resource_string("GPIB0::22::INSTR garbage").is_err());
 /// ```
 pub fn parse_resource_string(input: &str) -> Result<ResourceAddress> {
     let input = input.trim();
@@ -31,344 +46,682 @@ pub fn parse_resource_string(input: &str) -> Result<ResourceAddress> {
         );
     }
 
-    // Try each interface parser in order
-    if let Ok((_, addr)) = parse_usb(input) {
-        return Ok(addr);
-    }
-    if let Ok((_, addr)) = parse_tcpip(input) {
-        return Ok(addr);
-    }
-    if let Ok((_, addr)) = parse_gpib(input) {
-        return Ok(addr);
-    }
-    if let Ok((_, addr)) = parse_serial(input) {
-        return Ok(addr);
-    }
+    let p = Parser { input };
+    let components = p.split_components()?;
+    let (prefix, board) = p.parse_interface(components[0])?;
+    let rest = &components[1..];
 
-    Err(Error::new(StatusCode::ERROR_INV_RSRC_NAME)
-        .with_context(format!("could not parse resource string: {}", input)))
+    match prefix.to_ascii_uppercase().as_str() {
+        "USB" => p.parse_usb(board, rest),
+        "TCPIP" => p.parse_tcpip(board, rest),
+        "GPIB" => p.parse_gpib(board, rest),
+        "ASRL" => p.parse_serial(board, rest),
+        _ => Err(p.invalid(format!("unknown interface type '{prefix}'"))),
+    }
 }
 
-/// Component separator.
-const SEP: &str = "::";
+impl std::str::FromStr for ResourceAddress {
+    type Err = Error;
 
-/// Parse the separator `::`.
-fn separator(input: &str) -> IResult<&str, &str> {
-    tag(SEP)(input)
+    fn from_str(s: &str) -> Result<Self> {
+        parse_resource_string(s)
+    }
 }
 
-/// Parse an optional board number (e.g., USB0, GPIB1).
-fn parse_board_number(input: &str) -> IResult<&str, u16> {
-    map_res(take_while(|c: char| c.is_ascii_digit()), |s: &str| {
-        if s.is_empty() {
-            Ok(0u16)
-        } else {
-            s.parse::<u16>()
+/// Holds the input so that every error can quote it.
+struct Parser<'a> {
+    input: &'a str,
+}
+
+impl<'a> Parser<'a> {
+    fn invalid(&self, msg: impl std::fmt::Display) -> Error {
+        Error::new(StatusCode::ERROR_INV_RSRC_NAME)
+            .with_context(format!("invalid resource string '{}': {}", self.input, msg))
+    }
+
+    /// Split the input on `::`.
+    ///
+    /// A component that starts with `[` runs to the matching `]`, so that a
+    /// bracketed IPv6 address such as `[fe80::1]` stays in one piece. Empty
+    /// components are rejected.
+    fn split_components(&self) -> Result<Vec<&'a str>> {
+        let s = self.input;
+        let mut components = Vec::new();
+        let mut start = 0;
+
+        loop {
+            let end = if s[start..].starts_with('[') {
+                let close = s[start..]
+                    .find(']')
+                    .ok_or_else(|| self.invalid("unclosed '[' in component"))?;
+                let end = start + close + 1;
+                if end != s.len() && !s[end..].starts_with("::") {
+                    return Err(self.invalid("unexpected characters after ']'"));
+                }
+                end
+            } else {
+                s[start..].find("::").map_or(s.len(), |i| start + i)
+            };
+
+            let component = &s[start..end];
+            if component.is_empty() {
+                return Err(self.invalid("empty component"));
+            }
+            if component.chars().any(char::is_control) {
+                return Err(self.invalid("control character in component"));
+            }
+            components.push(component);
+
+            if end == s.len() {
+                return Ok(components);
+            }
+            start = end + 2;
+            if start == s.len() {
+                return Err(self.invalid("trailing '::'"));
+            }
         }
-    })(input)
-}
+    }
 
-/// Parse a hex value (0x1234 or decimal).
-fn parse_hex_u16(input: &str) -> IResult<&str, u16> {
-    alt((
-        // With 0x prefix
-        preceded(
-            tag_no_case("0x"),
-            map_res(take_while1(|c: char| c.is_ascii_hexdigit()), |s: &str| {
-                u16::from_str_radix(s, 16)
-            }),
-        ),
-        // Without prefix (decimal)
-        map_res(digit1, |s: &str| s.parse::<u16>()),
-    ))(input)
-}
+    /// Split the first component into its interface prefix and board number.
+    fn parse_interface(&self, component: &'a str) -> Result<(&'a str, u16)> {
+        let split = component
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(component.len());
+        let (prefix, board) = component.split_at(split);
+        if prefix.is_empty() {
+            return Err(self.invalid("missing interface type"));
+        }
+        let board = if board.is_empty() {
+            0
+        } else {
+            self.parse_decimal::<u16>(board, "board number")?
+        };
+        Ok((prefix, board))
+    }
 
-/// Parse a decimal integer (u16).
-fn parse_decimal_u16(input: &str) -> IResult<&str, u16> {
-    map_res(digit1, |s: &str| s.parse::<u16>())(input)
-}
+    fn parse_decimal<T: std::str::FromStr>(&self, s: &str, what: &str) -> Result<T> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(self.invalid(format!("{what} '{s}' is not a decimal number")));
+        }
+        s.parse()
+            .map_err(|_| self.invalid(format!("{what} '{s}' is out of range")))
+    }
 
-/// Parse a decimal integer (u8).
-fn parse_decimal_u8(input: &str) -> IResult<&str, u8> {
-    map_res(digit1, |s: &str| s.parse::<u8>())(input)
-}
+    /// Parse a `0x`-prefixed hexadecimal or a plain decimal `u16`.
+    fn parse_id(&self, s: &str, what: &str) -> Result<u16> {
+        match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => {
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(self.invalid(format!("{what} '{s}' is not a hex number")));
+                }
+                u16::from_str_radix(hex, 16)
+                    .map_err(|_| self.invalid(format!("{what} '{s}' is out of range")))
+            }
+            None => self.parse_decimal(s, what),
+        }
+    }
 
-/// Parse a serial number (alphanumeric string).
-fn parse_serial_number(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_')(input)
-}
+    fn parse_class(&self, s: &str) -> Result<ResourceClass> {
+        resource_class(s).ok_or_else(|| self.invalid(format!("unknown resource class '{s}'")))
+    }
 
-/// Parse resource class suffix.
-fn parse_resource_class(input: &str) -> IResult<&str, ResourceClass> {
-    alt((
-        value(ResourceClass::Instr, tag_no_case("INSTR")),
-        value(ResourceClass::Raw, tag_no_case("RAW")),
-        value(ResourceClass::Socket, tag_no_case("SOCKET")),
-        value(ResourceClass::Backplane, tag_no_case("BACKPLANE")),
-    ))(input)
-}
+    fn expect_class(
+        &self,
+        s: &str,
+        interface: InterfaceType,
+        allowed: &[ResourceClass],
+    ) -> Result<ResourceClass> {
+        let class = self.parse_class(s)?;
+        if allowed.contains(&class) {
+            Ok(class)
+        } else {
+            Err(self.invalid(format!(
+                "resource class {class} is not valid for {interface} resources"
+            )))
+        }
+    }
 
-/// Parse USB resource string.
-/// Format: USB[board]::manufacturer_id::model_code::serial_number[::interface_number][::INSTR|RAW]
-fn parse_usb(input: &str) -> IResult<&str, ResourceAddress> {
-    let (input, _) = tag_no_case("USB")(input)?;
-    let (input, board) = parse_board_number(input)?;
-    let (input, _) = separator(input)?;
-    let (input, manufacturer_id) = parse_hex_u16(input)?;
-    let (input, _) = separator(input)?;
-    let (input, model_code) = parse_hex_u16(input)?;
-    let (input, _) = separator(input)?;
-    let (input, serial_number) = parse_serial_number(input)?;
+    fn parse_usb(&self, board: u16, rest: &[&str]) -> Result<ResourceAddress> {
+        const CLASSES: &[ResourceClass] = &[ResourceClass::Instr, ResourceClass::Raw];
 
-    // Try to parse optional parts: [::interface_number][::INSTR|RAW]
-    let (input, opt_parts) = opt(preceded(separator, parse_usb_optional_parts))(input)?;
+        let [manufacturer, model, serial, tail @ ..] = rest else {
+            return Err(
+                self.invalid("USB resources need a manufacturer ID, model code and serial number")
+            );
+        };
+        let manufacturer_id = self.parse_id(manufacturer, "manufacturer ID")?;
+        let model_code = self.parse_id(model, "model code")?;
 
-    let (interface_number, resource_class) = opt_parts.unwrap_or((None, ResourceClass::Instr));
+        let (interface_number, resource_class) = match tail {
+            [] => (None, ResourceClass::Instr),
+            [x] if x.bytes().all(|b| b.is_ascii_digit()) => (
+                Some(self.parse_decimal(x, "USB interface number")?),
+                ResourceClass::Instr,
+            ),
+            [class] => (None, self.expect_class(class, InterfaceType::Usb, CLASSES)?),
+            [iface, class] => (
+                Some(self.parse_decimal(iface, "USB interface number")?),
+                self.expect_class(class, InterfaceType::Usb, CLASSES)?,
+            ),
+            _ => return Err(self.invalid("too many components for a USB resource")),
+        };
 
-    Ok((
-        input,
-        ResourceAddress::Usb(UsbAddress {
+        Ok(ResourceAddress::Usb(UsbAddress {
             board,
             manufacturer_id,
             model_code,
-            serial_number: serial_number.to_string(),
+            serial_number: (*serial).to_string(),
             interface_number,
             resource_class,
-        }),
-    ))
-}
-
-/// Parse optional USB parts: interface_number and/or resource class.
-fn parse_usb_optional_parts(input: &str) -> IResult<&str, (Option<u8>, ResourceClass)> {
-    if let Ok((remaining, iface)) = parse_decimal_u8(input) {
-        if let Ok((remaining2, _)) = separator(remaining)
-            && let Ok((remaining3, class)) = parse_resource_class(remaining2)
-        {
-            return Ok((remaining3, (Some(iface), class)));
-        }
-        return Ok((remaining, (Some(iface), ResourceClass::Instr)));
+        }))
     }
 
-    if let Ok((remaining, class)) = parse_resource_class(input) {
-        return Ok((remaining, (None, class)));
-    }
+    fn parse_tcpip(&self, board: u16, rest: &[&str]) -> Result<ResourceAddress> {
+        let [host, tail @ ..] = rest else {
+            return Err(self.invalid("TCPIP resources need a host address"));
+        };
+        let host = self.parse_host(host)?;
 
-    Ok((input, (None, ResourceClass::Instr)))
-}
+        let (lan_device_name, port, resource_class) = match tail {
+            [] => (None, None, ResourceClass::Instr),
+            [x] => match resource_class(x) {
+                Some(ResourceClass::Instr) => (None, None, ResourceClass::Instr),
+                Some(ResourceClass::Socket) => {
+                    return Err(self.invalid("SOCKET resources need a port number"));
+                }
+                Some(class) => {
+                    return Err(self.invalid(format!(
+                        "resource class {class} is not valid for TCPIP resources"
+                    )));
+                }
+                None => (
+                    Some(self.parse_lan_device_name(x)?),
+                    None,
+                    ResourceClass::Instr,
+                ),
+            },
+            [x, class] => match self.expect_class(
+                class,
+                InterfaceType::TcpIp,
+                &[ResourceClass::Instr, ResourceClass::Socket],
+            )? {
+                ResourceClass::Socket => (
+                    None,
+                    Some(self.parse_decimal::<u16>(x, "port")?),
+                    ResourceClass::Socket,
+                ),
+                _ => (
+                    Some(self.parse_lan_device_name(x)?),
+                    None,
+                    ResourceClass::Instr,
+                ),
+            },
+            _ => return Err(self.invalid("too many components for a TCPIP resource")),
+        };
 
-/// Parse hostname or IP address.
-fn parse_host(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')(input)
-}
-
-/// Parse LAN device name (e.g., "inst0", "hislip0").
-fn parse_lan_device_name(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| c.is_ascii_alphanumeric() || c == ',' || c == '-' || c == '_')(input)
-}
-
-/// Parse TCPIP resource string.
-/// Formats:
-///   TCPIP[board]::host_address[::lan_device_name][::INSTR]
-///   TCPIP[board]::host_address::port::SOCKET
-fn parse_tcpip(input: &str) -> IResult<&str, ResourceAddress> {
-    let (input, _) = tag_no_case("TCPIP")(input)?;
-    let (input, board) = parse_board_number(input)?;
-    let (input, _) = separator(input)?;
-    let (input, host) = parse_host(input)?;
-
-    // Try SOCKET format first (host::port::SOCKET)
-    if let Ok((remaining, _)) = separator(input)
-        && let Ok((remaining2, port)) = parse_decimal_u16(remaining)
-        && let Ok((remaining3, _)) = separator(remaining2)
-        && let Ok((remaining4, class)) = parse_resource_class(remaining3)
-        && class == ResourceClass::Socket
-    {
-        return Ok((
-            remaining4,
-            ResourceAddress::TcpIp(TcpIpAddress {
-                board,
-                host: host.to_string(),
-                lan_device_name: None,
-                port: Some(port),
-                resource_class: ResourceClass::Socket,
-            }),
-        ));
-    }
-
-    // Parse as INSTR format
-    let (input, lan_device_name) = opt(preceded(separator, parse_lan_device_name))(input)?;
-    let (input, resource_class) = opt(preceded(separator, parse_resource_class))(input)?;
-
-    // Filter out INSTR from lan_device_name if it was captured there
-    let lan_device_name = lan_device_name.and_then(|name| {
-        if name.eq_ignore_ascii_case("INSTR") {
-            None
-        } else {
-            Some(name.to_string())
-        }
-    });
-
-    Ok((
-        input,
-        ResourceAddress::TcpIp(TcpIpAddress {
+        Ok(ResourceAddress::TcpIp(TcpIpAddress {
             board,
-            host: host.to_string(),
+            host,
             lan_device_name,
-            port: None,
-            resource_class: resource_class.unwrap_or(ResourceClass::Instr),
-        }),
-    ))
-}
+            port,
+            resource_class,
+        }))
+    }
 
-/// Parse GPIB resource string.
-/// Format: GPIB[board]::primary_address[::secondary_address][::INSTR]
-fn parse_gpib(input: &str) -> IResult<&str, ResourceAddress> {
-    let (input, _) = tag_no_case("GPIB")(input)?;
-    let (input, board) = parse_board_number(input)?;
-    let (input, _) = separator(input)?;
-    let (input, primary_address) = parse_decimal_u8(input)?;
+    /// Parse a host name, IPv4 address or bracketed IPv6 address.
+    ///
+    /// IPv6 addresses are returned without their brackets.
+    fn parse_host(&self, s: &str) -> Result<String> {
+        if let Some(inner) = s.strip_prefix('[') {
+            let inner = inner
+                .strip_suffix(']')
+                .ok_or_else(|| self.invalid("unclosed '[' in host"))?;
+            let (addr, zone) = match inner.split_once('%') {
+                Some((addr, zone)) => (addr, Some(zone)),
+                None => (inner, None),
+            };
+            if addr.parse::<Ipv6Addr>().is_err() {
+                return Err(self.invalid(format!("'{inner}' is not a valid IPv6 address")));
+            }
+            if let Some(zone) = zone
+                && (zone.is_empty()
+                    || !zone
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            {
+                return Err(self.invalid(format!("invalid IPv6 zone '{zone}'")));
+            }
+            return Ok(inner.to_string());
+        }
 
-    // Try to parse optional parts
-    let (input, opt_parts) = opt(preceded(separator, parse_gpib_optional_parts))(input)?;
+        if s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            Ok(s.to_string())
+        } else {
+            Err(self.invalid(format!(
+                "invalid host '{s}' (IPv6 addresses must be written in brackets)"
+            )))
+        }
+    }
 
-    let (secondary_address, resource_class) = opt_parts.unwrap_or((None, ResourceClass::Instr));
+    /// Parse a LAN device name such as `inst0`, `gpib0,2` or `hislip0`.
+    fn parse_lan_device_name(&self, s: &str) -> Result<String> {
+        if s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '-' | '_' | '.'))
+        {
+            Ok(s.to_string())
+        } else {
+            Err(self.invalid(format!("invalid LAN device name '{s}'")))
+        }
+    }
 
-    Ok((
-        input,
-        ResourceAddress::Gpib(GpibAddress {
+    fn parse_gpib(&self, board: u16, rest: &[&str]) -> Result<ResourceAddress> {
+        const CLASSES: &[ResourceClass] = &[ResourceClass::Instr];
+
+        let [primary, tail @ ..] = rest else {
+            return Err(self.invalid("GPIB resources need a primary address"));
+        };
+        let primary_address = self.parse_gpib_address(primary, "primary address")?;
+
+        let (secondary_address, resource_class) = match tail {
+            [] => (None, ResourceClass::Instr),
+            [x] if x.bytes().all(|b| b.is_ascii_digit()) => (
+                Some(self.parse_gpib_address(x, "secondary address")?),
+                ResourceClass::Instr,
+            ),
+            [class] => (
+                None,
+                self.expect_class(class, InterfaceType::Gpib, CLASSES)?,
+            ),
+            [secondary, class] => (
+                Some(self.parse_gpib_address(secondary, "secondary address")?),
+                self.expect_class(class, InterfaceType::Gpib, CLASSES)?,
+            ),
+            _ => return Err(self.invalid("too many components for a GPIB resource")),
+        };
+
+        Ok(ResourceAddress::Gpib(GpibAddress {
             board,
             primary_address,
             secondary_address,
             resource_class,
-        }),
-    ))
-}
+        }))
+    }
 
-/// Parse optional GPIB parts: secondary_address and/or resource class.
-fn parse_gpib_optional_parts(input: &str) -> IResult<&str, (Option<u8>, ResourceClass)> {
-    if let Ok((remaining, secondary)) = parse_decimal_u8(input) {
-        if let Ok((remaining2, _)) = separator(remaining)
-            && let Ok((remaining3, class)) = parse_resource_class(remaining2)
-        {
-            return Ok((remaining3, (Some(secondary), class)));
+    /// GPIB primary and secondary addresses are 0-30.
+    fn parse_gpib_address(&self, s: &str, what: &str) -> Result<u8> {
+        let value = self.parse_decimal::<u8>(s, what)?;
+        if value > 30 {
+            return Err(self.invalid(format!("GPIB {what} {value} is out of range 0-30")));
         }
-        return Ok((remaining, (Some(secondary), ResourceClass::Instr)));
+        Ok(value)
     }
 
-    if let Ok((remaining, class)) = parse_resource_class(input) {
-        return Ok((remaining, (None, class)));
+    fn parse_serial(&self, board: u16, rest: &[&str]) -> Result<ResourceAddress> {
+        let resource_class = match rest {
+            [] => ResourceClass::Instr,
+            [class] => self.expect_class(class, InterfaceType::Serial, &[ResourceClass::Instr])?,
+            _ => return Err(self.invalid("too many components for an ASRL resource")),
+        };
+        Ok(ResourceAddress::Serial(SerialAddress {
+            board,
+            resource_class,
+        }))
     }
-
-    Ok((input, (None, ResourceClass::Instr)))
 }
 
-/// Parse Serial/ASRL resource string.
-/// Format: ASRL[board][::INSTR]
-fn parse_serial(input: &str) -> IResult<&str, ResourceAddress> {
-    let (input, _) = tag_no_case("ASRL")(input)?;
-    let (input, board) = parse_board_number(input)?;
-    let (input, resource_class) = opt(preceded(separator, parse_resource_class))(input)?;
-
-    Ok((
-        input,
-        ResourceAddress::Serial(SerialAddress {
-            board,
-            resource_class: resource_class.unwrap_or(ResourceClass::Instr),
-        }),
-    ))
+/// Recognise a resource class name, case-insensitively.
+fn resource_class(s: &str) -> Option<ResourceClass> {
+    [
+        ResourceClass::Instr,
+        ResourceClass::Raw,
+        ResourceClass::Socket,
+        ResourceClass::Backplane,
+    ]
+    .into_iter()
+    .find(|class| class.as_str().eq_ignore_ascii_case(s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn usb(s: &str) -> UsbAddress {
+        match parse_resource_string(s).unwrap() {
+            ResourceAddress::Usb(a) => a,
+            other => panic!("expected USB address, got {other:?}"),
+        }
+    }
+
+    fn tcpip(s: &str) -> TcpIpAddress {
+        match parse_resource_string(s).unwrap() {
+            ResourceAddress::TcpIp(a) => a,
+            other => panic!("expected TCPIP address, got {other:?}"),
+        }
+    }
+
+    fn gpib(s: &str) -> GpibAddress {
+        match parse_resource_string(s).unwrap() {
+            ResourceAddress::Gpib(a) => a,
+            other => panic!("expected GPIB address, got {other:?}"),
+        }
+    }
+
+    fn assert_invalid(s: &str) {
+        match parse_resource_string(s) {
+            Err(e) => assert_eq!(e.code(), StatusCode::ERROR_INV_RSRC_NAME, "{s}"),
+            Ok(a) => panic!("'{s}' should be rejected, parsed as {a:?}"),
+        }
+    }
+
     #[test]
     fn test_parse_usb_full() {
-        let result = parse_resource_string("USB0::0x1234::0x5678::SERIALNUM::INSTR");
-        assert!(result.is_ok());
-        let addr = result.unwrap();
-        if let ResourceAddress::Usb(usb) = addr {
-            assert_eq!(usb.board, 0);
-            assert_eq!(usb.manufacturer_id, 0x1234);
-            assert_eq!(usb.model_code, 0x5678);
-            assert_eq!(usb.serial_number, "SERIALNUM");
-            assert_eq!(usb.resource_class, ResourceClass::Instr);
-        } else {
-            panic!("Expected USB address");
-        }
+        let a = usb("USB0::0x1234::0x5678::SERIALNUM::INSTR");
+        assert_eq!(a.board, 0);
+        assert_eq!(a.manufacturer_id, 0x1234);
+        assert_eq!(a.model_code, 0x5678);
+        assert_eq!(a.serial_number, "SERIALNUM");
+        assert_eq!(a.interface_number, None);
+        assert_eq!(a.resource_class, ResourceClass::Instr);
     }
 
     #[test]
-    fn test_parse_usb_raw() {
-        let result = parse_resource_string("USB0::0x1234::0x5678::SN123::RAW");
-        assert!(result.is_ok());
-        if let ResourceAddress::Usb(usb) = result.unwrap() {
-            assert_eq!(usb.resource_class, ResourceClass::Raw);
-        }
+    fn test_parse_usb_variants() {
+        assert_eq!(
+            usb("USB0::0x1234::0x5678::SN123::RAW").resource_class,
+            ResourceClass::Raw
+        );
+        let a = usb("USB0::0x1234::0x5678::SN123::0::INSTR");
+        assert_eq!(a.interface_number, Some(0));
+        let a = usb("USB0::0x1234::0x5678::SN123::2");
+        assert_eq!(a.interface_number, Some(2));
+        assert_eq!(a.resource_class, ResourceClass::Instr);
+        // Class is optional, decimal IDs are allowed, board defaults to 0.
+        let a = usb("usb::4660::22136::SN");
+        assert_eq!(
+            (a.board, a.manufacturer_id, a.model_code),
+            (0, 0x1234, 0x5678)
+        );
+        assert_eq!(usb("USB3::0X1aB2::0x0001::SN::instr").board, 3);
     }
 
     #[test]
-    fn test_parse_usb_with_interface() {
-        let result = parse_resource_string("USB0::0x1234::0x5678::SN123::0::INSTR");
-        assert!(result.is_ok());
-        if let ResourceAddress::Usb(usb) = result.unwrap() {
-            assert_eq!(usb.interface_number, Some(0));
-        }
+    fn test_usb_serial_keeps_all_characters() {
+        // Previously "SN.1" was silently truncated to "SN", which could open
+        // a different device.
+        assert_eq!(
+            usb("USB0::0x1234::0x5678::SN.1::INSTR").serial_number,
+            "SN.1"
+        );
+        assert_eq!(
+            usb("USB0::0x1234::0x5678::A/B+C#1::INSTR").serial_number,
+            "A/B+C#1"
+        );
     }
 
     #[test]
     fn test_parse_tcpip_basic() {
-        let result = parse_resource_string("TCPIP::192.168.1.1::INSTR");
-        assert!(result.is_ok());
-        if let ResourceAddress::TcpIp(tcp) = result.unwrap() {
-            assert_eq!(tcp.host, "192.168.1.1");
-            assert_eq!(tcp.resource_class, ResourceClass::Instr);
-        }
+        let a = tcpip("TCPIP::192.168.1.1::INSTR");
+        assert_eq!(a.host, "192.168.1.1");
+        assert_eq!(a.lan_device_name, None);
+        assert_eq!(a.resource_class, ResourceClass::Instr);
+
+        let a = tcpip("TCPIP0::scope.lab.example");
+        assert_eq!(a.host, "scope.lab.example");
+        assert_eq!(a.resource_class, ResourceClass::Instr);
+    }
+
+    #[test]
+    fn test_parse_tcpip_lan_device_name() {
+        let a = tcpip("TCPIP0::10.0.0.5::hislip0::INSTR");
+        assert_eq!(a.lan_device_name.as_deref(), Some("hislip0"));
+        let a = tcpip("TCPIP0::10.0.0.5::gpib0,2");
+        assert_eq!(a.lan_device_name.as_deref(), Some("gpib0,2"));
+        assert_eq!(a.resource_class, ResourceClass::Instr);
     }
 
     #[test]
     fn test_parse_tcpip_socket() {
-        let result = parse_resource_string("TCPIP0::192.168.1.1::5025::SOCKET");
-        assert!(result.is_ok());
-        if let ResourceAddress::TcpIp(tcp) = result.unwrap() {
-            assert_eq!(tcp.port, Some(5025));
-            assert_eq!(tcp.resource_class, ResourceClass::Socket);
-        }
+        let a = tcpip("TCPIP0::192.168.1.1::5025::SOCKET");
+        assert_eq!(a.port, Some(5025));
+        assert_eq!(a.lan_device_name, None);
+        assert_eq!(a.resource_class, ResourceClass::Socket);
+    }
+
+    #[test]
+    fn test_parse_tcpip_ipv6() {
+        let a = tcpip("TCPIP0::[fe80::1]::INSTR");
+        assert_eq!(a.host, "fe80::1");
+        let a = tcpip("TCPIP0::[2001:db8::42]::5025::SOCKET");
+        assert_eq!(a.host, "2001:db8::42");
+        assert_eq!(a.port, Some(5025));
+        let a = tcpip("TCPIP0::[fe80::1%eth0]::inst0::INSTR");
+        assert_eq!(a.host, "fe80::1%eth0");
+
+        let s = "TCPIP0::[2001:db8::42]::5025::SOCKET";
+        assert_eq!(parse_resource_string(s).unwrap().to_resource_string(), s);
     }
 
     #[test]
     fn test_parse_gpib() {
-        let result = parse_resource_string("GPIB0::22::INSTR");
-        assert!(result.is_ok());
-        if let ResourceAddress::Gpib(gpib) = result.unwrap() {
-            assert_eq!(gpib.primary_address, 22);
-        }
-    }
-
-    #[test]
-    fn test_parse_gpib_with_secondary() {
-        let result = parse_resource_string("GPIB0::1::2::INSTR");
-        assert!(result.is_ok());
-        if let ResourceAddress::Gpib(gpib) = result.unwrap() {
-            assert_eq!(gpib.primary_address, 1);
-            assert_eq!(gpib.secondary_address, Some(2));
-        }
+        assert_eq!(gpib("GPIB0::22::INSTR").primary_address, 22);
+        let a = gpib("GPIB0::1::2::INSTR");
+        assert_eq!(a.primary_address, 1);
+        assert_eq!(a.secondary_address, Some(2));
+        let a = gpib("GPIB1::5::30");
+        assert_eq!((a.board, a.secondary_address), (1, Some(30)));
     }
 
     #[test]
     fn test_parse_serial() {
-        let result = parse_resource_string("ASRL1::INSTR");
-        assert!(result.is_ok());
-        if let ResourceAddress::Serial(serial) = result.unwrap() {
-            assert_eq!(serial.board, 1);
+        match parse_resource_string("ASRL1::INSTR").unwrap() {
+            ResourceAddress::Serial(s) => assert_eq!(s.board, 1),
+            other => panic!("expected serial address, got {other:?}"),
+        }
+        assert!(parse_resource_string("ASRL7").is_ok());
+    }
+
+    #[test]
+    fn test_whitespace_is_trimmed() {
+        assert_eq!(usb("  USB0::0x1::0x2::SN::INSTR\n").serial_number, "SN");
+    }
+
+    #[test]
+    fn test_rejects_trailing_input() {
+        for s in [
+            "USB0::0x1234::0x5678::SN::INSTRxyz",
+            "USB0::0x1234::0x5678::SN::INSTR::junk",
+            "USB0::0x1234::0x5678::SN::0::INSTR::junk",
+            "TCPIP0::host::inst0::INSTR::junk",
+            "TCPIP0::host::5025::SOCKET::junk",
+            "GPIB0::22::INSTR garbage",
+            "GPIB0::1::2::INSTR::3",
+            "ASRL1zzz",
+            "ASRL1::INSTR::x",
+        ] {
+            assert_invalid(s);
         }
     }
 
     #[test]
+    fn test_rejects_malformed() {
+        for s in [
+            "",
+            "   ",
+            "INSTR",
+            "0::INSTR",
+            "FOO0::1::INSTR",
+            "USB0",
+            "USB0::0x1234::0x5678",
+            "USB0::0x1234::::SN::INSTR",
+            "USB0::0x1234::0x5678::SN::",
+            "USB0::0x12345::0x5678::SN::INSTR",
+            "USB0::0xZZ::0x5678::SN::INSTR",
+            "USB0::0x::0x5678::SN::INSTR",
+            "USB0::0x1234::0x5678::SN::256::INSTR",
+            "USB0::0x1234::0x5678::SN::SOCKET",
+            "USB99999::0x1234::0x5678::SN::INSTR",
+            "TCPIP0::host::SOCKET",
+            "TCPIP0::host::RAW",
+            "TCPIP0::host::notaport::SOCKET",
+            "TCPIP0::host::70000::SOCKET",
+            "TCPIP0::host::inst0::RAW",
+            "TCPIP0::bad host::INSTR",
+            "TCPIP0::fe80::1::2::INSTR",
+            "TCPIP0::[fe80::1::INSTR",
+            "TCPIP0::[not-ipv6]::INSTR",
+            "TCPIP0::[fe80::1]x::INSTR",
+            "TCPIP0::[fe80::1%]::INSTR",
+            "GPIB0::31::INSTR",
+            "GPIB0::1::31::INSTR",
+            "GPIB0::INSTR",
+            "GPIB0::22::RAW",
+            "ASRL1::SOCKET",
+            "USB0::0x1234::0x5678::S\u{7}N::INSTR",
+        ] {
+            assert_invalid(s);
+        }
+    }
+
+    #[test]
+    fn test_from_str() {
+        let a: ResourceAddress = "GPIB0::22::INSTR".parse().unwrap();
+        assert_eq!(a.interface_type(), InterfaceType::Gpib);
+        assert!("nope".parse::<ResourceAddress>().is_err());
+    }
+
+    #[test]
     fn test_roundtrip() {
-        let original = "USB0::0x1234::0x5678::SN123::INSTR";
-        let addr = parse_resource_string(original).unwrap();
-        let reconstructed = addr.to_resource_string();
-        assert_eq!(original, reconstructed);
+        for s in [
+            "USB0::0x1234::0x5678::SN123::INSTR",
+            "USB1::0xABCD::0x0001::SN.1::3::RAW",
+            "TCPIP0::192.168.1.1::INSTR",
+            "TCPIP0::host::hislip0::INSTR",
+            "TCPIP2::host::5025::SOCKET",
+            "TCPIP0::[::1]::INSTR",
+            "GPIB0::22::INSTR",
+            "GPIB0::1::2::INSTR",
+            "ASRL1::INSTR",
+        ] {
+            assert_eq!(parse_resource_string(s).unwrap().to_resource_string(), s);
+        }
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn usb_address() -> impl Strategy<Value = ResourceAddress> {
+            (
+                any::<u16>(),
+                any::<u16>(),
+                any::<u16>(),
+                "[A-Za-z0-9._/+#-]{1,24}",
+                proptest::option::of(any::<u8>()),
+                prop_oneof![Just(ResourceClass::Instr), Just(ResourceClass::Raw)],
+            )
+                .prop_map(|(board, mid, model, serial, iface, class)| {
+                    ResourceAddress::Usb(UsbAddress {
+                        board,
+                        manufacturer_id: mid,
+                        model_code: model,
+                        serial_number: serial,
+                        interface_number: iface,
+                        resource_class: class,
+                    })
+                })
+        }
+
+        fn host() -> impl Strategy<Value = String> {
+            prop_oneof![
+                "[a-z][a-z0-9-]{0,10}(\\.[a-z0-9-]{1,8}){0,2}",
+                any::<std::net::Ipv4Addr>().prop_map(|a| a.to_string()),
+                any::<std::net::Ipv6Addr>().prop_map(|a| a.to_string()),
+            ]
+        }
+
+        fn tcpip_address() -> impl Strategy<Value = ResourceAddress> {
+            let instr = (
+                any::<u16>(),
+                host(),
+                proptest::option::of("[a-z][a-z0-9_]{0,6}(,[0-9]{1,4})?"),
+            )
+                .prop_map(|(board, host, lan)| {
+                    ResourceAddress::TcpIp(TcpIpAddress {
+                        board,
+                        host,
+                        lan_device_name: lan,
+                        port: None,
+                        resource_class: ResourceClass::Instr,
+                    })
+                });
+            let socket = (any::<u16>(), host(), any::<u16>()).prop_map(|(board, host, port)| {
+                ResourceAddress::TcpIp(TcpIpAddress {
+                    board,
+                    host,
+                    lan_device_name: None,
+                    port: Some(port),
+                    resource_class: ResourceClass::Socket,
+                })
+            });
+            prop_oneof![instr, socket]
+        }
+
+        fn gpib_address() -> impl Strategy<Value = ResourceAddress> {
+            (any::<u16>(), 0u8..=30, proptest::option::of(0u8..=30)).prop_map(
+                |(board, primary, secondary)| {
+                    ResourceAddress::Gpib(GpibAddress {
+                        board,
+                        primary_address: primary,
+                        secondary_address: secondary,
+                        resource_class: ResourceClass::Instr,
+                    })
+                },
+            )
+        }
+
+        fn serial_address() -> impl Strategy<Value = ResourceAddress> {
+            any::<u16>().prop_map(|board| {
+                ResourceAddress::Serial(SerialAddress {
+                    board,
+                    resource_class: ResourceClass::Instr,
+                })
+            })
+        }
+
+        fn address() -> impl Strategy<Value = ResourceAddress> {
+            prop_oneof![
+                usb_address(),
+                tcpip_address(),
+                gpib_address(),
+                serial_address()
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn formatted_addresses_parse_back(addr in address()) {
+                let s = addr.to_resource_string();
+                let parsed = parse_resource_string(&s);
+                prop_assert_eq!(parsed.ok(), Some(addr), "{}", s);
+            }
+
+            #[test]
+            fn parsing_never_panics(s in "\\PC{0,64}") {
+                let _ = parse_resource_string(&s);
+            }
+
+            #[test]
+            fn parsing_is_canonical(
+                s in "(USB|TCPIP|GPIB|ASRL|usb|tcpip)[0-9]{0,2}(::[A-Za-z0-9.,\\[\\]:%-]{1,10}){0,5}"
+            ) {
+                // Anything accepted formats to a string that parses to the same address.
+                if let Ok(addr) = parse_resource_string(&s) {
+                    let again = parse_resource_string(&addr.to_resource_string());
+                    prop_assert_eq!(again.ok(), Some(addr));
+                }
+            }
+        }
     }
 }

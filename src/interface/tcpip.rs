@@ -121,9 +121,15 @@ impl std::fmt::Debug for TcpSocketConnection {
 
 impl TcpSocketConnection {
     async fn connect(host: &str, port: u16) -> Result<Self> {
-        let addr = format!("{}:{}", host, port);
+        // Only used for messages; connect with (host, port) so that IPv6
+        // literals don't need brackets.
+        let addr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
 
-        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port)))
             .await
             .map_err(|_| Error::new(StatusCode::ERROR_TMO).with_context("connection timeout"))?
             .map_err(|e| {

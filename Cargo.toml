@@ -22,8 +22,7 @@ async-trait = "0.1"
 # Error handling
 thiserror = "2"
 
-# Parsing
-nom = "7"
+# Pattern matching for find_resources
 regex = "1"
 
 # USB support (pure Rust, async)
@@ -34,5 +33,6 @@ parking_lot = "0.12"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
+proptest = "1"
 ratatui = "0.30"
 crossterm = "0.29"
