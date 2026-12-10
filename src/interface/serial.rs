@@ -314,7 +314,10 @@ mod tests {
 
     /// A session on one end of a pseudo-terminal, and the other end.
     fn pair() -> (Session, SerialStream) {
-        let (ours, device) = SerialStream::pair().unwrap();
+        // The slave end is the terminal, like a real serial port; the master
+        // end plays the instrument. Querying the master as if it were a
+        // terminal gives wrong answers on macOS.
+        let (device, ours) = SerialStream::pair().unwrap();
         let address = ResourceAddress::Serial(SerialAddress {
             board: 0,
             port_name: Some("/dev/pts/test".into()),
@@ -431,7 +434,13 @@ mod tests {
         }
 
         device.write_all(b"xyz").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Wait for the bytes to cross the pseudo-terminal.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while get(attrs::ASRL_AVAIL_NUM).await != AttrValue::U32(3)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(get(attrs::ASRL_AVAIL_NUM).await, AttrValue::U32(3));
         session.clear().await.unwrap();
         assert_eq!(get(attrs::ASRL_AVAIL_NUM).await, AttrValue::U32(0));
