@@ -2,6 +2,7 @@
 //!
 //! References are to the "VDS6000 Series Programming Manual" v1.0.4.
 
+// Each example uses only some of these.
 #![allow(dead_code)]
 
 /// OWON's USB vendor ID.
@@ -69,14 +70,10 @@ impl WaveformPacket {
     /// sends when it has no new data.
     pub fn parse(data: &[u8]) -> Result<Option<Self>, String> {
         let u16_at = |offset: usize| -> Option<u16> {
-            Some(u16::from_le_bytes(
-                data.get(offset..offset + 2)?.try_into().ok()?,
-            ))
+            Some(u16::from_le_bytes(*data.get(offset..)?.first_chunk()?))
         };
         let u32_at = |offset: usize| -> Option<u32> {
-            Some(u32::from_le_bytes(
-                data.get(offset..offset + 4)?.try_into().ok()?,
-            ))
+            Some(u32::from_le_bytes(*data.get(offset..)?.first_chunk()?))
         };
         let f32_at = |offset: usize| -> Option<f64> {
             u32_at(offset).map(|bits| f64::from(f32::from_bits(bits)))
@@ -106,8 +103,10 @@ impl WaveformPacket {
                 .get(pos + 2..pos + 2 + points * 2)
                 .ok_or_else(|| format!("packet ends inside channel {channel}'s data"))?;
             let samples = bytes
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b))
                 .collect();
             traces.push(Trace { channel, samples });
             pos += 2 + points * 2;

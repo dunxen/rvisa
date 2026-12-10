@@ -89,12 +89,11 @@ impl HislipConnection {
             .await?;
         let reply = async_.recv().await?;
         expect(&reply, kind::ASYNC_MAXIMUM_MESSAGE_SIZE_RESPONSE)?;
-        let size: [u8; 8] = reply
+        let size = reply
             .payload
-            .as_slice()
-            .try_into()
-            .map_err(|_| protocol_error("bad maximum message size response"))?;
-        let max_message_size = usize::try_from(u64::from_be_bytes(size))
+            .as_array::<8>()
+            .ok_or_else(|| protocol_error("bad maximum message size response"))?;
+        let max_message_size = usize::try_from(u64::from_be_bytes(*size))
             .unwrap_or(usize::MAX)
             .max(1);
 

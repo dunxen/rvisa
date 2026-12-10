@@ -193,7 +193,7 @@ async fn main() -> rvisa::Result<()> {
 }
 
 /// Example: Configure for 1kHz sine wave measurement
-#[allow(dead_code)]
+#[expect(dead_code, reason = "shown for reference; not called by main")]
 async fn configure_for_1khz_sine(instr: &Session) -> rvisa::Result<()> {
     // About 5 cycles at 1 kHz across the 10 divisions.
     instr.write_string(":HORIzontal:SCALe 500us").await?;

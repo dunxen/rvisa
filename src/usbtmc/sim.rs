@@ -7,7 +7,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use parking_lot::Mutex;
 
 use super::constants::{ControlRequest, MsgId, TmcStatus};
@@ -290,7 +289,6 @@ impl SimPipe {
     }
 }
 
-#[async_trait]
 impl Pipe for SimPipe {
     fn interface_number(&self) -> u8 {
         0

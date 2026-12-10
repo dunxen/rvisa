@@ -217,7 +217,7 @@ mod tests {
             let mut buf = [0u8; 512];
             let (n, from) = server.recv_from(&mut buf).await.unwrap();
             let call = &buf[..n];
-            let xid = u32::from_be_bytes(call[..4].try_into().unwrap());
+            let xid = u32::from_be_bytes(*call.first_chunk().unwrap());
             // Program, version and procedure of the call, then the args.
             assert_eq!(&call[12..24], &[0, 1, 0x86, 0xA0, 0, 0, 0, 2, 0, 0, 0, 3]);
             assert_eq!(&call[40..44], &[0, 0x06, 0x07, 0xAF]);

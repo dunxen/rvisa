@@ -3,9 +3,9 @@
 //! [`TmcDevice`](super::TmcDevice) speaks the protocol over a [`Pipe`]. The
 //! real implementation, [`NusbPipe`], uses nusb; tests use a simulated device.
 
+use std::future::Future;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use nusb::transfer::{Buffer, Bulk, ControlIn, ControlType, In, Interrupt, Out};
 
 use crate::error::{Error, Result};
@@ -37,7 +37,6 @@ pub(crate) enum BulkEndpoint {
 /// Futures returned by these methods may be dropped before completion (when
 /// a session operation times out). The transfer then stays pending in the
 /// implementation until [`cancel_pending`](Pipe::cancel_pending) is called.
-#[async_trait]
 pub(crate) trait Pipe: Send + Sync {
     /// The USBTMC interface number.
     fn interface_number(&self) -> u8;
@@ -52,31 +51,31 @@ pub(crate) trait Pipe: Send + Sync {
     fn has_interrupt_in(&self) -> bool;
 
     /// Send one bulk-OUT transfer.
-    async fn bulk_out(&mut self, data: Vec<u8>) -> Result<()>;
+    fn bulk_out(&mut self, data: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
 
     /// Receive one bulk-IN transfer of at most `len` bytes, which must be a
     /// multiple of the maximum packet size. Completes on a short packet.
-    async fn bulk_in(&mut self, len: usize) -> Result<Vec<u8>>;
+    fn bulk_in(&mut self, len: usize) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
     /// Receive one interrupt-IN notification.
-    async fn interrupt_in(&mut self) -> Result<Vec<u8>>;
+    fn interrupt_in(&mut self) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
     /// Send a class-specific IN control request.
-    async fn control_in(
+    fn control_in(
         &mut self,
         recipient: Recipient,
         request: u8,
         value: u16,
         index: u16,
         length: u16,
-    ) -> Result<Vec<u8>>;
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
     /// Clear a halt (stall) on a bulk endpoint.
-    async fn clear_halt(&mut self, ep: BulkEndpoint) -> Result<()>;
+    fn clear_halt(&mut self, ep: BulkEndpoint) -> impl Future<Output = Result<()>> + Send;
 
     /// Cancel transfers left pending by an interrupted operation, and wait
     /// until they have been returned.
-    async fn cancel_pending(&mut self);
+    fn cancel_pending(&mut self) -> impl Future<Output = ()> + Send;
 }
 
 /// [`Pipe`] over a claimed nusb interface.
@@ -108,7 +107,6 @@ impl NusbPipe {
     }
 }
 
-#[async_trait]
 impl Pipe for NusbPipe {
     fn interface_number(&self) -> u8 {
         self.interface.interface_number()

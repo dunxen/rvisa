@@ -15,8 +15,8 @@ pub(crate) const HEADER_LEN: usize = 16;
 /// Largest payload accepted, to bound memory use on a misbehaving server.
 pub(crate) const MAX_PAYLOAD: u64 = 256 * 1024 * 1024;
 
-/// HiSLIP message types.
-#[allow(dead_code)]
+/// HiSLIP message types. Not all of them are used.
+#[expect(dead_code)]
 pub(crate) mod kind {
     pub const INITIALIZE: u8 = 0;
     pub const INITIALIZE_RESPONSE: u8 = 1;
@@ -83,8 +83,10 @@ impl Message {
         if &input[..2] != b"HS" {
             return Err(protocol_error("message does not start with \"HS\""));
         }
-        let parameter = u32::from_be_bytes(input[4..8].try_into().unwrap());
-        let len = u64::from_be_bytes(input[8..16].try_into().unwrap());
+        // The header is 16 bytes: "HS", type, control, parameter, length.
+        let header: &[u8; HEADER_LEN] = input.first_chunk().expect("length checked above");
+        let parameter = u32::from_be_bytes(*header[4..8].as_array().unwrap());
+        let len = u64::from_be_bytes(*header[8..].as_array().unwrap());
         if len > MAX_PAYLOAD {
             return Err(protocol_error(format!("{len}-byte payload is too large")));
         }

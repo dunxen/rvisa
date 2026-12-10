@@ -84,10 +84,7 @@ pub(crate) fn parse_response(msg: &[u8]) -> Option<Vec<Record>> {
             TYPE_A if len == 4 => {
                 RData::Addr(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).into())
             }
-            TYPE_AAAA if len == 16 => {
-                let bytes: [u8; 16] = rdata.try_into().ok()?;
-                RData::Addr(Ipv6Addr::from(bytes).into())
-            }
+            TYPE_AAAA if len == 16 => RData::Addr(Ipv6Addr::from(*rdata.as_array::<16>()?).into()),
             _ => RData::Other,
         };
         out.push(Record { name, data });

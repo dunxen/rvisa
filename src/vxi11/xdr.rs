@@ -83,7 +83,7 @@ impl<'a> Decoder<'a> {
         Ok(self.u32()? as i32)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the test server"))]
     pub fn bool(&mut self) -> Result<bool> {
         match self.u32()? {
             0 => Ok(false),
@@ -99,7 +99,7 @@ impl<'a> Decoder<'a> {
         Ok(data)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the test server"))]
     pub fn string(&mut self) -> Result<String> {
         let data = self.opaque()?;
         String::from_utf8(data.to_vec()).map_err(|_| malformed("string is not UTF-8"))

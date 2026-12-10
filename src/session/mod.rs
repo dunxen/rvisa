@@ -263,7 +263,10 @@ fn closed() -> Error {
 
 impl Session {
     /// Create a new session with default attributes.
-    #[cfg_attr(not(feature = "usb"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "usb", feature = "tcpip", test)),
+        expect(dead_code, reason = "used by the USB and TCP/IP interfaces")
+    )]
     pub(crate) fn new(
         id: SessionId,
         address: ResourceAddress,

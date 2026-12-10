@@ -28,10 +28,10 @@ regex = "1"
 # USB support (pure Rust, async)
 nusb = { version = "0.2", optional = true }
 socket2 = { version = "0.6", optional = true }
-tokio-serial = { version = "5.4", optional = true, default-features = false }
+tokio-serial = { version = "5.5", optional = true, default-features = false }
 
 # Utilities
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Logging
 tracing = "0.1"
