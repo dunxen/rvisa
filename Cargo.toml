@@ -26,7 +26,9 @@ thiserror = "2"
 regex = "1"
 
 # USB support (pure Rust, async)
-nusb = { version = "0.2", optional = true }
+# The `tokio` feature lets nusb run its blocking calls (opening a device,
+# claiming an interface, ...) on tokio's blocking pool when awaited.
+nusb = { version = "0.2", optional = true, features = ["tokio"] }
 socket2 = { version = "0.6", optional = true }
 tokio-serial = { version = "5.5", optional = true, default-features = false }
 

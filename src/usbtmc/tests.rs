@@ -421,3 +421,16 @@ async fn usb_attributes() {
         AttrValue::U16(0)
     );
 }
+
+/// nusb runs some operations on a blocking thread and panics when they are
+/// awaited without one of its runtime features. Listing devices does that on
+/// Windows; opening one does it everywhere. With no USB devices attached
+/// only the listing is checked, but an open error (no permission, say) still
+/// passes: the panic happens before nusb tries.
+#[tokio::test]
+async fn nusb_operations_can_be_awaited() {
+    let mut devices = nusb::list_devices().await.unwrap();
+    if let Some(info) = devices.next() {
+        let _ = info.open().await;
+    }
+}
