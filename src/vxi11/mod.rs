@@ -24,10 +24,10 @@ use rpc::RpcClient;
 use xdr::{Decoder, Encoder};
 
 /// Core channel program.
-const DEVICE_CORE: u32 = 0x0607AF;
+pub(crate) const DEVICE_CORE: u32 = 0x0607AF;
 /// Abort channel program.
 const DEVICE_ASYNC: u32 = 0x0607B0;
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 /// Core channel procedures.
 mod proc {

@@ -17,7 +17,7 @@ serial = ["dep:tokio-serial"]
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "macros"] }
 async-trait = "0.1"
 
 # Error handling

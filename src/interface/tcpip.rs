@@ -25,6 +25,9 @@ const RECV_CHUNK: usize = 64 * 1024;
 pub struct TcpIpInterface {
     /// Default port for SOCKET connections.
     default_port: u16,
+    /// How long `find_resources` waits for LAN instruments; `None` turns
+    /// discovery off.
+    discovery_timeout: Option<std::time::Duration>,
 }
 
 impl TcpIpInterface {
@@ -32,7 +35,31 @@ impl TcpIpInterface {
     pub fn new() -> Self {
         Self {
             default_port: 5025, // SCPI raw socket default
+            discovery_timeout: None,
         }
+    }
+
+    /// Search the local network for instruments when finding resources,
+    /// waiting `timeout` for answers (see [`crate::discovery`]). Off by
+    /// default, since it makes every `find_resources` call take this long.
+    ///
+    /// ```rust,no_run
+    /// # async fn example() -> rvisa::Result<()> {
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    /// use rvisa::interface::tcpip::TcpIpInterface;
+    ///
+    /// let rm = rvisa::DefaultRM::open().await?;
+    /// rm.register_interface(Arc::new(
+    ///     TcpIpInterface::new().with_discovery(Duration::from_secs(1)),
+    /// ));
+    /// let found = rm.find_resources("TCPIP?*::INSTR").await?.collect_all().await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_discovery(mut self, timeout: std::time::Duration) -> Self {
+        self.discovery_timeout = Some(timeout);
+        self
     }
 
     /// Set the default port.
@@ -55,9 +82,10 @@ impl Interface for TcpIpInterface {
     }
 
     async fn enumerate_resources(&self) -> Result<Vec<ResourceAddress>> {
-        // TCP/IP resources typically cannot be enumerated automatically
-        // Would require network scanning or mDNS/DNS-SD discovery
-        Ok(Vec::new())
+        match self.discovery_timeout {
+            Some(timeout) => Ok(crate::discovery::discover_lan(timeout).await),
+            None => Ok(Vec::new()),
+        }
     }
 
     async fn open_session(

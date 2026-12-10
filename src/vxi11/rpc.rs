@@ -80,19 +80,7 @@ impl RpcClient {
 
         let xid = self.next_xid;
         self.next_xid = self.next_xid.wrapping_add(1);
-        let message = Encoder::new()
-            .u32(xid)
-            .u32(CALL)
-            .u32(2)
-            .u32(self.program)
-            .u32(self.version)
-            .u32(procedure)
-            .u32(AUTH_NONE)
-            .u32(0)
-            .u32(AUTH_NONE)
-            .u32(0)
-            .bytes(args)
-            .finish();
+        let message = encode_call(xid, self.program, self.version, procedure, args);
         let len = u32::try_from(message.len())
             .ok()
             .filter(|&len| len < LAST_FRAGMENT)
@@ -140,6 +128,29 @@ impl RpcClient {
             self.input.extend_from_slice(&chunk[..n]);
         }
     }
+}
+
+/// Encode an RPC call message (without record marking).
+pub(crate) fn encode_call(
+    xid: u32,
+    program: u32,
+    version: u32,
+    procedure: u32,
+    args: &[u8],
+) -> Vec<u8> {
+    Encoder::new()
+        .u32(xid)
+        .u32(CALL)
+        .u32(2)
+        .u32(program)
+        .u32(version)
+        .u32(procedure)
+        .u32(AUTH_NONE)
+        .u32(0)
+        .u32(AUTH_NONE)
+        .u32(0)
+        .bytes(args)
+        .finish()
 }
 
 /// Find the port of an RPC program through the portmapper on `host`.
@@ -201,7 +212,7 @@ fn parse_record(input: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
 }
 
 /// The result of the reply to call `xid`, or `None` for another call's reply.
-fn parse_reply(record: &[u8], xid: u32) -> Result<Option<&[u8]>> {
+pub(crate) fn parse_reply(record: &[u8], xid: u32) -> Result<Option<&[u8]>> {
     let mut d = Decoder::new(record);
     if d.u32()? != xid {
         return Ok(None);

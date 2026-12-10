@@ -7,7 +7,7 @@ A pure Rust implementation of the VISA (Virtual Instrument Software Architecture
 - **Pure Rust** - No C dependencies or bindings to NI-VISA/Keysight VISA
 - **Async-first** - Built on Tokio for efficient async I/O
 - **USB TMC** - Full USB Test & Measurement Class support via `nusb`, including USB488 trigger/status-byte and termination-character reads
-- **Resource discovery** - Automatic detection of connected USB instruments (network discovery not yet implemented)
+- **Resource discovery** - USB instruments and serial ports, plus opt-in LAN discovery (VXI-11 broadcast and mDNS/DNS-SD, as LXI instruments use)
 - **VISA resource strings** - Strict parsing of USB, TCPIP (including bracketed IPv6 hosts), GPIB and ASRL resource strings (`USB0::0x1234::0x5678::SERIAL::INSTR`)
 - **Pattern matching** - Find resources with VISA search expressions (`USB?*::INSTR`, `(USB|GPIB)[0-9]+::?*`)
 
@@ -176,6 +176,27 @@ written and the size of each response (at
 
 ## Examples
 
+### Listing instruments
+
+Finds USB, serial and LAN instruments and asks each for `*IDN?`:
+
+```bash
+cargo run --example list_resources
+```
+
+LAN discovery is off by default because it waits for answers. Turn it on by
+registering a TCP/IP interface with a timeout, or call
+`rvisa::discovery::discover_lan` directly:
+
+```rust
+use std::{sync::Arc, time::Duration};
+use rvisa::interface::tcpip::TcpIpInterface;
+
+rm.register_interface(Arc::new(
+    TcpIpInterface::new().with_discovery(Duration::from_secs(1)),
+));
+```
+
 ### OWON VDS6000 Oscilloscope
 
 A complete example with TUI waveform plotting:
@@ -213,11 +234,13 @@ rvisa/
 │   ├── interface/      # Abstract device interface, TCP/IP transport
 │   ├── vxi11/          # VXI-11 client (XDR, ONC RPC, core/abort channels)
 │   ├── hislip/         # HiSLIP client (IVI-6.1)
+│   ├── discovery/      # LAN discovery (VXI-11 broadcast, mDNS)
 │   ├── ieee488.rs      # IEEE 488.2 block parsing
 │   ├── attribute/      # VISA attributes
 │   ├── types/          # Status codes, types
 │   └── error.rs        # Error handling
 └── examples/
+    ├── list_resources.rs    # Find instruments and query *IDN?
     ├── owon_vds6000.rs      # Basic oscilloscope control
     └── owon_vds6000_plot.rs # TUI waveform display
 ```
