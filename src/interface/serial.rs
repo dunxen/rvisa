@@ -399,20 +399,25 @@ mod tests {
     async fn port_settings() {
         let (session, mut device) = pair();
         let get = async |attr| session.get_attribute(attr).await.unwrap();
-        session
-            .set_attribute(attrs::ASRL_BAUD, 115_200u32)
-            .await
-            .unwrap();
-        assert_eq!(get(attrs::ASRL_BAUD).await, AttrValue::U32(115_200));
-        // A pseudo-terminal accepts, but ignores, the character size, parity
-        // and stop bits, so only check that they are accepted.
-        for (attr, value) in [
-            (attrs::ASRL_DATA_BITS, 7u16),
-            (attrs::ASRL_PARITY, asrl::PAR_EVEN),
-            (attrs::ASRL_STOP_BITS, asrl::STOP_TWO),
-            (attrs::ASRL_FLOW_CNTRL, asrl::FLOW_NONE),
-        ] {
-            session.set_attribute(attr, value).await.unwrap();
+        // On macOS every settings change also sets the baud rate with the
+        // IOSSIOSPEED ioctl, which pseudo-terminals reject with ENOTTY, so
+        // valid settings can only be applied on other systems.
+        if cfg!(not(any(target_os = "macos", target_os = "ios"))) {
+            session
+                .set_attribute(attrs::ASRL_BAUD, 115_200u32)
+                .await
+                .unwrap();
+            assert_eq!(get(attrs::ASRL_BAUD).await, AttrValue::U32(115_200));
+            // A pseudo-terminal accepts, but ignores, the character size,
+            // parity and stop bits, so only check that they are accepted.
+            for (attr, value) in [
+                (attrs::ASRL_DATA_BITS, 7u16),
+                (attrs::ASRL_PARITY, asrl::PAR_EVEN),
+                (attrs::ASRL_STOP_BITS, asrl::STOP_TWO),
+                (attrs::ASRL_FLOW_CNTRL, asrl::FLOW_NONE),
+            ] {
+                session.set_attribute(attr, value).await.unwrap();
+            }
         }
 
         for (attr, bad) in [
