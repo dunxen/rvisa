@@ -12,7 +12,7 @@ categories = ["hardware-support", "science"]
 [features]
 default = ["usb", "tcpip"]
 usb = ["dep:nusb"]
-tcpip = []
+tcpip = ["dep:socket2"]
 
 [dependencies]
 # Async runtime
@@ -27,9 +27,13 @@ regex = "1"
 
 # USB support (pure Rust, async)
 nusb = { version = "0.2", optional = true }
+socket2 = { version = "0.6", optional = true }
 
 # Utilities
 parking_lot = "0.12"
+
+# Logging
+tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

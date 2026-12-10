@@ -134,6 +134,33 @@ let samples: Vec<u8> = instr.query_block(":WAVeform:DATA?").await?;
 
 For a response that is already in memory, use `rvisa::ieee488::parse_block`.
 
+### Attributes, locking and closing
+
+Sessions expose VISA attributes by their standard IDs:
+
+```rust
+use rvisa::attribute::attrs;
+
+instr.set_attribute(attrs::TMO_VALUE, 5000u32).await?;
+let serial = instr.get_attribute(attrs::USB_SERIAL_NUM).await?;
+```
+
+`open_resource_with` takes an `OpenOptions` with the `viOpen` access mode
+and open timeout. `ViAccessMode::ExclusiveLock` locks the resource as it
+opens; `lock_exclusive`/`unlock` do the same on an open session. While one
+session holds the lock, I/O through other sessions of the same resource
+manager fails with `VI_ERROR_RSRC_LOCKED`. Locks don't extend to other
+processes, and shared locks aren't supported.
+
+A session closes its device when the last `Arc<Session>` is dropped, or
+straight away with `session.close()` or `rm.close(id)`. The resource manager
+doesn't keep sessions alive.
+
+Logging goes through [`tracing`](https://docs.rs/tracing): attach a
+subscriber to see opens, closes, clears, USB transfer recovery, commands
+written and the size of each response (at
+`trace` level).
+
 ## Examples
 
 ### OWON VDS6000 Oscilloscope

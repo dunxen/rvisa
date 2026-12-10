@@ -398,3 +398,26 @@ fn bulk_in_lengths_cover_padding() {
     assert_eq!(dev.bulk_in_len(MAX_TRANSFER_SIZE) % 64, 0);
     let _ = Duration::ZERO;
 }
+
+#[tokio::test]
+async fn usb_attributes() {
+    use crate::attribute::{AttrValue, attrs};
+
+    let (session, _) = session_with(|_| {}).await;
+    let get = async |attr| session.get_attribute(attr).await.unwrap();
+    assert_eq!(get(attrs::USB_PROTOCOL).await, AttrValue::U16(1));
+    assert_eq!(get(attrs::IS_4882_COMPLIANT).await, AttrValue::Bool(true));
+    assert_eq!(get(attrs::USB_INTFC_NUM).await, AttrValue::U16(0));
+    let err = session
+        .set_attribute(attrs::USB_PROTOCOL, 0u16)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), StatusCode::ERROR_NSUP_ATTR);
+
+    let (dev, _) = device_with(|_| {}, false).await;
+    let session = Session::new(SessionId::new(2), address(), Box::new(dev));
+    assert_eq!(
+        session.get_attribute(attrs::USB_PROTOCOL).await.unwrap(),
+        AttrValue::U16(0)
+    );
+}

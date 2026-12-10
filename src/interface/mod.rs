@@ -14,10 +14,11 @@ pub(crate) mod mock;
 
 use async_trait::async_trait;
 
+use crate::attribute::AttrValue;
 use crate::error::{Error, Result};
 use crate::resource::types::{InterfaceType, ResourceAddress};
 use crate::session::Session;
-use crate::types::StatusCode;
+use crate::types::{StatusCode, ViAttr};
 
 /// Session ID type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +165,21 @@ pub trait DeviceConnection: Send + Sync {
     /// A read into an empty buffer returns immediately with
     /// [`ReadStatus::MaxCount`].
     async fn read(&mut self, buffer: &mut [u8], term_char: Option<u8>) -> Result<ReadOutcome>;
+
+    /// Get a transport-specific attribute.
+    ///
+    /// The session handles its own attributes (timeout, termination
+    /// character, ...) and those derived from the resource string; anything
+    /// else is passed here. The default supports none.
+    async fn get_attribute(&mut self, attr: ViAttr) -> Result<AttrValue> {
+        Err(crate::attribute::not_supported(attr))
+    }
+
+    /// Set a transport-specific attribute. The default supports none.
+    async fn set_attribute(&mut self, attr: ViAttr, value: &AttrValue) -> Result<()> {
+        let _ = value;
+        Err(crate::attribute::not_supported(attr))
+    }
 
     /// Whether [`read`](Self::read) can stop on a termination character.
     /// Defaults to `false`.

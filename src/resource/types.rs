@@ -31,6 +31,19 @@ impl InterfaceType {
             Self::Pxi => "PXI",
         }
     }
+
+    /// The VISA interface type code (`VI_INTF_*`), as reported by the
+    /// `VI_ATTR_INTF_TYPE` attribute.
+    pub fn visa_code(&self) -> u16 {
+        match self {
+            Self::Gpib => 1,
+            Self::Vxi => 2,
+            Self::Serial => 4,
+            Self::Pxi => 5,
+            Self::TcpIp => 6,
+            Self::Usb => 7,
+        }
+    }
 }
 
 impl fmt::Display for InterfaceType {

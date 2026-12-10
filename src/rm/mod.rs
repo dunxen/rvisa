@@ -4,24 +4,50 @@
 //! It manages interface registration, session tracking, and resource discovery.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
+use crate::attribute::Timeout;
 use crate::error::{Error, Result};
 use crate::interface::{Interface, SessionId};
 use crate::resource::parse_resource_string;
 use crate::resource::pattern::VisaPattern;
 use crate::resource::types::{InterfaceType, ResourceAddress};
-use crate::session::Session;
-use crate::types::StatusCode;
+use crate::session::{LockTable, Session};
+use crate::types::{StatusCode, ViAccessMode};
+
+/// Options for [`DefaultRM::open_resource_with`] (the `accessMode` and
+/// `openTimeout` parameters of `viOpen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// [`NoLock`](ViAccessMode::NoLock) or
+    /// [`ExclusiveLock`](ViAccessMode::ExclusiveLock). Other modes are not
+    /// supported.
+    pub access_mode: ViAccessMode,
+    /// How long to wait for the connection to be established (and, with
+    /// `ExclusiveLock`, for the lock). Defaults to 5 seconds.
+    pub open_timeout: Timeout,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            access_mode: ViAccessMode::NoLock,
+            open_timeout: Timeout::Milliseconds(5000),
+        }
+    }
+}
 
 /// The Default VISA Resource Manager.
 ///
 /// This is the central coordination point for all VISA operations.
 /// It manages interface registration, session tracking, and resource discovery.
+///
+/// Sessions are tracked weakly: a session is closed and its device released
+/// when the last `Arc<Session>` is dropped, or when it is closed explicitly.
 ///
 /// # Example
 ///
@@ -46,8 +72,10 @@ pub struct DefaultRM {
     session_counter: AtomicU32,
     /// Registered interfaces by type.
     interfaces: RwLock<HashMap<InterfaceType, Arc<dyn Interface>>>,
-    /// Active sessions by ID.
-    sessions: RwLock<HashMap<SessionId, Arc<Session>>>,
+    /// Sessions opened through this resource manager.
+    sessions: RwLock<HashMap<SessionId, Weak<Session>>>,
+    /// Exclusive locks held by those sessions.
+    locks: Arc<LockTable>,
 }
 
 impl DefaultRM {
@@ -55,11 +83,7 @@ impl DefaultRM {
     ///
     /// This initializes the resource manager and registers all built-in interfaces.
     pub async fn open() -> Result<Arc<Self>> {
-        let rm = Arc::new(Self {
-            session_counter: AtomicU32::new(1),
-            interfaces: RwLock::new(HashMap::new()),
-            sessions: RwLock::new(HashMap::new()),
-        });
+        let rm = Arc::new(Self::empty());
 
         // Register built-in interfaces
         #[cfg(feature = "usb")]
@@ -73,6 +97,16 @@ impl DefaultRM {
         }
 
         Ok(rm)
+    }
+
+    /// A resource manager with no interfaces registered.
+    fn empty() -> Self {
+        Self {
+            session_counter: AtomicU32::new(1),
+            interfaces: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(HashMap::new()),
+            locks: Arc::default(),
+        }
     }
 
     /// Register an interface with the resource manager.
@@ -96,17 +130,42 @@ impl DefaultRM {
         interfaces.get(&interface_type).cloned()
     }
 
-    /// Open a session to a resource.
+    /// Open a session to a resource with the default [`OpenOptions`].
     ///
     /// # Arguments
     /// * `resource_string` - VISA resource string (e.g., "USB0::0x1234::0x5678::SN::INSTR")
-    ///
-    /// # Returns
-    /// * `Ok(Arc<Session>)` - Successfully opened session
-    /// * `Err(Error)` - Error opening session
     pub async fn open_resource(&self, resource_string: &str) -> Result<Arc<Session>> {
+        self.open_resource_with(resource_string, OpenOptions::default())
+            .await
+    }
+
+    /// Open a session to a resource (`viOpen`).
+    ///
+    /// With [`ViAccessMode::ExclusiveLock`], the session takes an exclusive
+    /// lock on the resource as it opens; this fails with
+    /// `VI_ERROR_RSRC_LOCKED` if another session holds one.
+    pub async fn open_resource_with(
+        &self,
+        resource_string: &str,
+        options: OpenOptions,
+    ) -> Result<Arc<Session>> {
+        match options.access_mode {
+            ViAccessMode::NoLock | ViAccessMode::ExclusiveLock => {}
+            mode => {
+                return Err(Error::new(StatusCode::ERROR_NSUP_OPER)
+                    .with_context(format!("access mode {mode:?} is not supported")));
+            }
+        }
+
         // Parse the resource string
         let address = parse_resource_string(resource_string)?;
+
+        // Fail early rather than connect to a resource that is locked.
+        let key = address.to_resource_string().to_ascii_uppercase();
+        if options.access_mode == ViAccessMode::ExclusiveLock && self.locks.holder(&key).is_some() {
+            return Err(Error::new(StatusCode::ERROR_RSRC_LOCKED)
+                .with_context(format!("{key} is locked by another session")));
+        }
 
         // Find the appropriate interface
         let interface_type = address.interface_type();
@@ -119,24 +178,43 @@ impl DefaultRM {
         let session_id = SessionId::new(self.session_counter.fetch_add(1, Ordering::SeqCst));
 
         // Open the session through the interface
-        let session = interface.open_session(session_id, address).await?;
+        let open = interface.open_session(session_id, address);
+        let mut session = match options.open_timeout.as_duration() {
+            None => open.await?,
+            Some(limit) => tokio::time::timeout(limit, open).await.map_err(|_| {
+                Error::new(StatusCode::ERROR_TMO)
+                    .with_context(format!("timed out opening {resource_string}"))
+            })??,
+        };
+        session.set_lock_table(self.locks.clone());
+        tracing::debug!(
+            session = session_id.raw(),
+            resource = resource_string,
+            "session opened"
+        );
         let session = Arc::new(session);
+        if options.access_mode == ViAccessMode::ExclusiveLock {
+            session.lock_exclusive()?;
+        }
 
-        // Track the session
+        // Track the session, forgetting ones that have been dropped.
         {
             let mut sessions = self.sessions.write();
-            sessions.insert(session_id, session.clone());
+            sessions.retain(|_, s| s.strong_count() > 0);
+            sessions.insert(session_id, Arc::downgrade(&session));
         }
 
         Ok(session)
     }
 
-    /// Close a session.
+    /// Close a session (`viClose`). Unknown or already-closed sessions are
+    /// ignored.
     pub async fn close(&self, session_id: SessionId) -> Result<()> {
-        let session = {
-            let mut sessions = self.sessions.write();
-            sessions.remove(&session_id)
-        };
+        let session = self
+            .sessions
+            .write()
+            .remove(&session_id)
+            .and_then(|s| s.upgrade());
 
         if let Some(session) = session {
             session.close().await?;
@@ -145,7 +223,31 @@ impl DefaultRM {
         Ok(())
     }
 
+    /// Close every session opened through this resource manager.
+    pub async fn close_all(&self) -> Result<()> {
+        let sessions: Vec<_> = self.sessions.write().drain().map(|(_, s)| s).collect();
+        let mut first_error = None;
+        for session in sessions.iter().filter_map(Weak::upgrade) {
+            if let Err(e) = session.close().await {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The sessions opened through this resource manager that are still alive.
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        self.sessions
+            .read()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
     /// Find resources matching a pattern (viFindRsrc equivalent).
+    ///
+    /// Interfaces that fail to enumerate are skipped (the failure is logged
+    /// with `tracing`), so one broken backend doesn't hide the others.
     ///
     /// # Arguments
     /// * `pattern` - VISA pattern expression (e.g., "?*::INSTR", "USB?*INSTR")
@@ -169,15 +271,18 @@ impl DefaultRM {
         // Spawn async task to enumerate all interfaces
         tokio::spawn(async move {
             for interface in interfaces {
-                if let Ok(resources) = interface.enumerate_resources().await {
-                    for resource in resources {
-                        let resource_string = resource.to_resource_string();
-                        if pattern_clone.matches(&resource_string)
-                            && tx.send(resource).await.is_err()
-                        {
-                            // Receiver dropped, stop enumeration
-                            return;
-                        }
+                let resources = match interface.enumerate_resources().await {
+                    Ok(resources) => resources,
+                    Err(err) => {
+                        tracing::warn!(interface = interface.name(), %err, "resource discovery failed");
+                        continue;
+                    }
+                };
+                for resource in resources {
+                    let resource_string = resource.to_resource_string();
+                    if pattern_clone.matches(&resource_string) && tx.send(resource).await.is_err() {
+                        // Receiver dropped, stop enumeration
+                        return;
                     }
                 }
             }
@@ -201,9 +306,13 @@ impl DefaultRM {
         Ok((interface_type, board, address))
     }
 
-    /// Get the number of active sessions.
+    /// Get the number of sessions that are still alive.
     pub fn active_session_count(&self) -> usize {
-        self.sessions.read().len()
+        self.sessions
+            .read()
+            .values()
+            .filter(|s| s.strong_count() > 0)
+            .count()
     }
 
     /// List all registered interface types.
@@ -274,5 +383,203 @@ impl std::fmt::Debug for FindList {
             .field("count", &self.count)
             .field("pattern", &self.pattern.original())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+
+    use super::*;
+    use crate::interface::mock::{MockDevice, MockHandle};
+
+    /// A GPIB "interface" whose devices are mocks.
+    #[derive(Default)]
+    struct FakeGpib {
+        opened: Mutex<Vec<MockHandle>>,
+        open_delay: Option<Duration>,
+        fail_enumerate: bool,
+    }
+
+    impl std::fmt::Debug for FakeGpib {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FakeGpib")
+        }
+    }
+
+    #[async_trait]
+    impl Interface for FakeGpib {
+        fn interface_type(&self) -> InterfaceType {
+            InterfaceType::Gpib
+        }
+
+        async fn enumerate_resources(&self) -> Result<Vec<ResourceAddress>> {
+            if self.fail_enumerate {
+                return Err(Error::new(StatusCode::ERROR_SYSTEM_ERROR));
+            }
+            Ok(vec![
+                parse_resource_string("GPIB0::5::INSTR")?,
+                parse_resource_string("GPIB0::7::INSTR")?,
+            ])
+        }
+
+        async fn open_session(
+            &self,
+            session_id: SessionId,
+            address: ResourceAddress,
+        ) -> Result<Session> {
+            if let Some(delay) = self.open_delay {
+                tokio::time::sleep(delay).await;
+            }
+            let (dev, state) = MockDevice::responding(|_| b"OK\n".to_vec());
+            self.opened.lock().push(state);
+            Ok(Session::new(session_id, address, Box::new(dev)))
+        }
+
+        fn name(&self) -> &'static str {
+            "fake GPIB"
+        }
+    }
+
+    fn rm_with(gpib: FakeGpib) -> (DefaultRM, Arc<FakeGpib>) {
+        let rm = DefaultRM::empty();
+        let gpib = Arc::new(gpib);
+        rm.register_interface(gpib.clone());
+        (rm, gpib)
+    }
+
+    #[tokio::test]
+    async fn sessions_are_tracked_weakly() {
+        let (rm, _) = rm_with(FakeGpib::default());
+        let a = rm.open_resource("GPIB0::5::INSTR").await.unwrap();
+        let b = rm.open_resource("gpib::7::instr").await.unwrap();
+        assert_ne!(a.id(), b.id());
+        assert_eq!(rm.active_session_count(), 2);
+
+        drop(b);
+        assert_eq!(rm.active_session_count(), 1);
+        assert_eq!(rm.sessions().len(), 1);
+        assert_eq!(a.query("*IDN?").await.unwrap(), "OK\n");
+    }
+
+    #[tokio::test]
+    async fn close_closes_the_device() {
+        let (rm, gpib) = rm_with(FakeGpib::default());
+        let a = rm.open_resource("GPIB0::5::INSTR").await.unwrap();
+        let b = rm.open_resource("GPIB0::7::INSTR").await.unwrap();
+
+        rm.close(a.id()).await.unwrap();
+        assert!(gpib.opened.lock()[0].lock().closed);
+        assert!(a.is_closed().await);
+        assert_eq!(rm.active_session_count(), 1);
+        // Closing again, or closing an unknown id, is harmless.
+        rm.close(a.id()).await.unwrap();
+
+        rm.close_all().await.unwrap();
+        assert!(gpib.opened.lock()[1].lock().closed);
+        assert!(b.is_closed().await);
+        assert_eq!(rm.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn exclusive_open() {
+        let (rm, _) = rm_with(FakeGpib::default());
+        let exclusive = OpenOptions {
+            access_mode: ViAccessMode::ExclusiveLock,
+            ..Default::default()
+        };
+        let a = rm
+            .open_resource_with("GPIB0::5::INSTR", exclusive)
+            .await
+            .unwrap();
+
+        let err = rm
+            .open_resource_with("GPIB0::5::INSTR", exclusive)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_RSRC_LOCKED);
+
+        // A plain open succeeds but can't do I/O while the lock is held.
+        let b = rm.open_resource("GPIB0::5::INSTR").await.unwrap();
+        let err = b.query("*IDN?").await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_RSRC_LOCKED);
+        // Other resources are unaffected.
+        let c = rm
+            .open_resource_with("GPIB0::7::INSTR", exclusive)
+            .await
+            .unwrap();
+        assert_eq!(c.query("*IDN?").await.unwrap(), "OK\n");
+
+        drop(a);
+        assert_eq!(b.query("*IDN?").await.unwrap(), "OK\n");
+    }
+
+    #[tokio::test]
+    async fn unsupported_access_mode() {
+        let (rm, _) = rm_with(FakeGpib::default());
+        let options = OpenOptions {
+            access_mode: ViAccessMode::SharedLock,
+            ..Default::default()
+        };
+        let err = rm
+            .open_resource_with("GPIB0::5::INSTR", options)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_NSUP_OPER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_timeout() {
+        let (rm, _) = rm_with(FakeGpib {
+            open_delay: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let options = OpenOptions {
+            open_timeout: Timeout::Milliseconds(100),
+            ..Default::default()
+        };
+        let err = rm
+            .open_resource_with("GPIB0::5::INSTR", options)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_TMO);
+        assert_eq!(rm.active_session_count(), 0);
+
+        // With no limit, the slow open completes.
+        let options = OpenOptions {
+            open_timeout: Timeout::Infinite,
+            ..Default::default()
+        };
+        rm.open_resource_with("GPIB0::5::INSTR", options)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_interface() {
+        let (rm, _) = rm_with(FakeGpib::default());
+        let err = rm.open_resource("ASRL1::INSTR").await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_RSRC_NFOUND);
+    }
+
+    #[tokio::test]
+    async fn find_resources_skips_failing_interfaces() {
+        let (rm, _) = rm_with(FakeGpib::default());
+        let mut found = rm.find_resources("GPIB?*::7::INSTR").await.unwrap();
+        let mut all = Vec::new();
+        while let Some(r) = found.next().await {
+            all.push(r.to_resource_string());
+        }
+        assert_eq!(all, ["GPIB0::7::INSTR"]);
+
+        let (rm, _) = rm_with(FakeGpib {
+            fail_enumerate: true,
+            ..Default::default()
+        });
+        let mut found = rm.find_resources("?*").await.unwrap();
+        assert_eq!(found.next().await, None);
     }
 }

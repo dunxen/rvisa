@@ -28,10 +28,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::attribute::{self, AttrValue, attrs};
 use crate::error::{Error, Result};
 use crate::interface::{DeviceConnection, ReadOutcome, ReadStatus};
 use crate::resource::types::{ResourceClass, UsbAddress};
-use crate::types::StatusCode;
+use crate::types::{StatusCode, ViAttr};
 
 pub use constants::*;
 pub use discovery::discover_devices;
@@ -166,9 +167,23 @@ impl DeviceConnection for TmcDevice {
     async fn read_stb(&mut self) -> Result<u8> {
         self.0.read_stb().await
     }
+
+    async fn get_attribute(&mut self, attr: ViAttr) -> Result<AttrValue> {
+        self.0.usb_attribute(attr)
+    }
 }
 
 impl<P: Pipe> Tmc<P> {
+    /// The USB-specific attributes (`VI_ATTR_USB_*`, `VI_ATTR_4882_COMPLIANT`).
+    fn usb_attribute(&self, attr: ViAttr) -> Result<AttrValue> {
+        match attr {
+            attrs::USB_PROTOCOL => Ok(AttrValue::U16(if self.usb488 { 1 } else { 0 })),
+            attrs::USB_INTFC_NUM => Ok(AttrValue::U16(self.pipe.interface_number().into())),
+            attrs::IS_4882_COMPLIANT => Ok(AttrValue::Bool(self.usb488)),
+            _ => Err(attribute::not_supported(attr)),
+        }
+    }
+
     /// Wrap an opened pipe and query the device's capabilities.
     pub(crate) async fn with_pipe(pipe: P, usb488: bool) -> Self {
         let mut tmc = Self {
@@ -215,6 +230,7 @@ impl<P: Pipe> Tmc<P> {
         let Some(interrupted) = self.interrupted.take() else {
             return Ok(());
         };
+        tracing::debug!(?interrupted, "aborting interrupted USBTMC transfer");
         self.pipe.cancel_pending().await;
         let result = match interrupted {
             Interrupted::BulkOut(btag) => self.abort_bulk_out(btag).await,
@@ -669,6 +685,10 @@ impl<P: Pipe> DeviceConnection for Tmc<P> {
 
     async fn read_stb(&mut self) -> Result<u8> {
         Tmc::read_stb(self).await
+    }
+
+    async fn get_attribute(&mut self, attr: ViAttr) -> Result<AttrValue> {
+        self.usb_attribute(attr)
     }
 }
 

@@ -27,6 +27,8 @@ pub(crate) struct MockState {
     pub supports_term_char: bool,
     /// Number of clear() calls.
     pub clears: usize,
+    /// Whether close() has been called.
+    pub closed: bool,
 }
 
 impl MockState {
@@ -55,6 +57,7 @@ impl MockDevice {
             clear_output_on_write: true,
             supports_term_char: true,
             clears: 0,
+            closed: false,
         }));
         (
             Self {
@@ -130,6 +133,7 @@ impl DeviceConnection for MockDevice {
     }
 
     async fn close(&mut self) -> Result<()> {
+        self.state.lock().closed = true;
         Ok(())
     }
 

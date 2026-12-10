@@ -57,7 +57,7 @@ pub mod session;
 // Re-export commonly used items
 pub use error::{Error, Result};
 pub use resource::types::{InterfaceType, ResourceAddress, ResourceClass};
-pub use rm::DefaultRM;
+pub use rm::{DefaultRM, OpenOptions};
 pub use session::Session;
 pub use types::{StatusCode, ViAccessMode, ViSession};
 
@@ -74,7 +74,7 @@ pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::interface::{ReadOutcome, ReadStatus};
     pub use crate::resource::types::{InterfaceType, ResourceAddress, ResourceClass};
-    pub use crate::rm::DefaultRM;
+    pub use crate::rm::{DefaultRM, OpenOptions};
     pub use crate::session::Session;
     pub use crate::types::{StatusCode, ViAccessMode, ViSession};
 }

@@ -20,30 +20,43 @@
 //! the read of a [`query`](Session::query) can't interleave with another
 //! task's.
 
+mod lock;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use crate::attribute::Timeout;
+use crate::attribute::{self, AttrValue, Timeout, attrs};
 use crate::error::{Error, Result};
 use crate::ieee488::{self, BlockHeader};
 use crate::interface::{DeviceConnection, ReadOutcome, SessionId};
 use crate::resource::types::ResourceAddress;
-use crate::types::StatusCode;
+use crate::types::{StatusCode, ViAttr};
+
+pub(crate) use lock::LockTable;
 
 /// Size of each read when collecting a whole response.
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Represents an open session to a VISA resource.
+///
+/// A session stays open until [`close`](Session::close) is called or the
+/// last reference to it is dropped; either releases the device.
 pub struct Session {
     /// Unique session identifier.
     id: SessionId,
     /// The parsed resource address.
     address: ResourceAddress,
-    /// The underlying device connection.
-    connection: Mutex<Box<dyn DeviceConnection>>,
+    /// Canonical resource string, the key for locks.
+    resource: String,
+    /// The underlying device connection; `None` once closed.
+    connection: Mutex<Option<Box<dyn DeviceConnection>>>,
     /// Session attributes.
     attributes: Mutex<SessionAttributes>,
+    /// Exclusive locks, shared with the other sessions of the same
+    /// resource manager.
+    locks: Arc<LockTable>,
 }
 
 /// Session configuration attributes.
@@ -227,6 +240,10 @@ fn into_string(bytes: Vec<u8>) -> Result<String> {
     })
 }
 
+fn closed() -> Error {
+    Error::new(StatusCode::ERROR_INV_OBJECT).with_context("the session is closed")
+}
+
 impl Session {
     /// Create a new session with default attributes.
     #[cfg_attr(not(feature = "usb"), allow(dead_code))]
@@ -245,12 +262,20 @@ impl Session {
         connection: Box<dyn DeviceConnection>,
         attributes: SessionAttributes,
     ) -> Self {
+        tracing::debug!(session = id.raw(), resource = %address, "session opened");
         Self {
             id,
+            resource: address.to_resource_string().to_ascii_uppercase(),
             address,
-            connection: Mutex::new(connection),
+            connection: Mutex::new(Some(connection)),
             attributes: Mutex::new(attributes),
+            locks: Arc::default(),
         }
+    }
+
+    /// Share a resource manager's lock table.
+    pub(crate) fn set_lock_table(&mut self, locks: Arc<LockTable>) {
+        self.locks = locks;
     }
 
     /// Get the session ID.
@@ -268,10 +293,17 @@ impl Session {
         self.address.to_resource_string()
     }
 
+    /// Whether the session has been closed.
+    pub async fn is_closed(&self) -> bool {
+        self.connection.lock().await.is_none()
+    }
+
     /// Run `f` with the connection locked and a snapshot of the attributes.
     async fn with_io<T>(&self, f: impl AsyncFnOnce(&mut Io<'_>) -> Result<T>) -> Result<T> {
         let attrs = self.attributes.lock().await.clone();
         let mut conn = self.connection.lock().await;
+        let conn = conn.as_mut().ok_or_else(closed)?;
+        self.locks.check(&self.resource, self.id)?;
         let mut io = Io {
             conn: &mut **conn,
             attrs: &attrs,
@@ -279,17 +311,36 @@ impl Session {
         f(&mut io).await
     }
 
+    /// Run `f` on the connection, for operations other than reads and writes.
+    async fn with_connection<T>(
+        &self,
+        f: impl AsyncFnOnce(&mut dyn DeviceConnection) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.connection.lock().await;
+        let conn = conn.as_mut().ok_or_else(closed)?;
+        self.locks.check(&self.resource, self.id)?;
+        f(&mut **conn).await
+    }
+
     /// Write raw bytes to the device as one message (`viWrite`).
     ///
     /// Nothing is appended. The last byte carries END if
     /// [`send_end_enabled`](SessionAttributes::send_end_enabled) is set.
     pub async fn write(&self, data: &[u8]) -> Result<usize> {
-        self.with_io(async |io| io.write(data).await).await
+        let result = self.with_io(async |io| io.write(data).await).await;
+        tracing::trace!(
+            session = self.id.raw(),
+            len = data.len(),
+            ok = result.is_ok(),
+            "write"
+        );
+        result
     }
 
     /// Write a command, followed by the
     /// [write termination](SessionAttributes::write_termination).
     pub async fn write_string(&self, command: &str) -> Result<usize> {
+        tracing::trace!(session = self.id.raw(), command, "write_string");
         self.with_io(async |io| io.write_command(command).await)
             .await
     }
@@ -301,11 +352,14 @@ impl Session {
     /// [`MaxCount`](crate::interface::ReadStatus::MaxCount), the rest of the
     /// response is still waiting: read again to get it.
     pub async fn read(&self, buffer: &mut [u8]) -> Result<ReadOutcome> {
-        self.with_io(async |io| {
-            let term_char = io.attrs.term_char();
-            io.read(buffer, term_char).await
-        })
-        .await
+        let result = self
+            .with_io(async |io| {
+                let term_char = io.attrs.term_char();
+                io.read(buffer, term_char).await
+            })
+            .await;
+        tracing::trace!(session = self.id.raw(), outcome = ?result.as_ref().ok(), "read");
+        result
     }
 
     /// Read a whole response as raw bytes.
@@ -344,12 +398,20 @@ impl Session {
 
     /// Send a command and read the whole response as raw bytes.
     pub async fn query_bytes(&self, command: &str) -> Result<Vec<u8>> {
-        self.with_io(async |io| {
-            io.write_command(command).await?;
-            let term_char = io.attrs.term_char();
-            io.read_message(term_char).await
-        })
-        .await
+        let result = self
+            .with_io(async |io| {
+                io.write_command(command).await?;
+                let term_char = io.attrs.term_char();
+                io.read_message(term_char).await
+            })
+            .await;
+        tracing::trace!(
+            session = self.id.raw(),
+            command,
+            response_len = result.as_ref().map(Vec::len).ok(),
+            "query"
+        );
+        result
     }
 
     /// Send a command and read an IEEE 488.2 arbitrary block response, such
@@ -403,6 +465,7 @@ impl Session {
     pub async fn set_term_char(&self, term_char: u8, enabled: bool) -> Result<()> {
         if enabled {
             let conn = self.connection.lock().await;
+            let conn = conn.as_ref().ok_or_else(closed)?;
             if !conn.supports_term_char() {
                 return Err(Error::new(StatusCode::ERROR_NSUP_ATTR)
                     .with_context("device does not support termination character"));
@@ -414,28 +477,166 @@ impl Session {
         Ok(())
     }
 
-    /// Close the session.
+    /// Read an attribute (`viGetAttribute`).
+    ///
+    /// ```rust,no_run
+    /// # async fn example(instr: &rvisa::Session) -> rvisa::Result<()> {
+    /// use rvisa::attribute::attrs;
+    ///
+    /// let timeout = instr.get_attribute(attrs::TMO_VALUE).await?;
+    /// let serial = instr.get_attribute(attrs::USB_SERIAL_NUM).await?;
+    /// println!("timeout {timeout} ms, serial number {serial}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_attribute(&self, attr: ViAttr) -> Result<AttrValue> {
+        {
+            let a = self.attributes.lock().await;
+            match attr {
+                attrs::TMO_VALUE => return Ok(AttrValue::U32(a.timeout_ms)),
+                attrs::SEND_END_EN => return Ok(AttrValue::Bool(a.send_end_enabled)),
+                attrs::TERMCHAR => return Ok(AttrValue::U8(a.term_char)),
+                attrs::TERMCHAR_EN => return Ok(AttrValue::Bool(a.term_char_enabled)),
+                _ => {}
+            }
+        }
+        if attr == attrs::RSRC_LOCK_STATE {
+            let locked = self.locks.holder(&self.resource) == Some(self.id);
+            return Ok(AttrValue::U32(u32::from(locked)));
+        }
+        if let Some(value) = self.address_attribute(attr) {
+            return Ok(value);
+        }
+
+        let mut conn = self.connection.lock().await;
+        let conn = conn.as_mut().ok_or_else(closed)?;
+        conn.get_attribute(attr).await
+    }
+
+    /// Attributes that come from the resource string.
+    fn address_attribute(&self, attr: ViAttr) -> Option<AttrValue> {
+        use crate::resource::types::ResourceAddress as A;
+        let a = &self.address;
+        let value = match (attr, a) {
+            (attrs::RSRC_NAME, _) => AttrValue::String(self.resource_string()),
+            (attrs::RSRC_CLASS, _) => AttrValue::String(a.resource_class().as_str().into()),
+            (attrs::INTF_TYPE, _) => AttrValue::U16(a.interface_type().visa_code()),
+            (attrs::INTF_NUM, _) => AttrValue::U16(a.board()),
+            (attrs::INTF_INST_NAME, _) => {
+                AttrValue::String(format!("{}{}", a.interface_type().prefix(), a.board()))
+            }
+            (attrs::MANF_ID, A::Usb(u)) => AttrValue::U16(u.manufacturer_id),
+            (attrs::MODEL_CODE, A::Usb(u)) => AttrValue::U16(u.model_code),
+            (attrs::USB_SERIAL_NUM, A::Usb(u)) => AttrValue::String(u.serial_number.clone()),
+            (attrs::TCPIP_ADDR, A::TcpIp(t)) => AttrValue::String(t.host.clone()),
+            (attrs::TCPIP_PORT, A::TcpIp(t)) => AttrValue::U16(t.port?),
+            (attrs::TCPIP_DEVICE_NAME, A::TcpIp(t)) => {
+                AttrValue::String(t.lan_device_name.clone()?)
+            }
+            (attrs::GPIB_PRIMARY_ADDR, A::Gpib(g)) => AttrValue::U16(g.primary_address.into()),
+            (attrs::GPIB_SECONDARY_ADDR, A::Gpib(g)) => {
+                AttrValue::U16(g.secondary_address.map_or(0xFFFF, u16::from))
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    /// Write an attribute (`viSetAttribute`).
+    ///
+    /// ```rust,no_run
+    /// # async fn example(instr: &rvisa::Session) -> rvisa::Result<()> {
+    /// use rvisa::attribute::attrs;
+    ///
+    /// instr.set_attribute(attrs::TMO_VALUE, 5000u32).await?;
+    /// instr.set_attribute(attrs::TERMCHAR_EN, true).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_attribute(&self, attr: ViAttr, value: impl Into<AttrValue>) -> Result<()> {
+        let value = value.into();
+        tracing::debug!(session = self.id.raw(), ?attr, %value, "set attribute");
+        match attr {
+            attrs::TMO_VALUE => {
+                self.set_timeout(value.as_u32(attr)?).await;
+                Ok(())
+            }
+            attrs::SEND_END_EN => {
+                self.set_send_end(value.as_bool(attr)?).await;
+                Ok(())
+            }
+            attrs::TERMCHAR => {
+                self.attributes.lock().await.term_char = value.as_u8(attr)?;
+                Ok(())
+            }
+            attrs::TERMCHAR_EN => {
+                let term_char = self.attributes.lock().await.term_char;
+                self.set_term_char(term_char, value.as_bool(attr)?).await
+            }
+            attrs::RSRC_LOCK_STATE => Err(attribute::read_only(attr)),
+            _ if self.address_attribute(attr).is_some() => Err(attribute::read_only(attr)),
+            _ => {
+                let mut conn = self.connection.lock().await;
+                let conn = conn.as_mut().ok_or_else(closed)?;
+                conn.set_attribute(attr, &value).await
+            }
+        }
+    }
+
+    /// Take an exclusive lock on the resource (`viLock` with
+    /// `VI_EXCLUSIVE_LOCK`).
+    ///
+    /// While locked, I/O through other sessions of the same resource manager
+    /// fails with `VI_ERROR_RSRC_LOCKED`. Locking fails the same way if
+    /// another session holds the lock. Locks don't extend to other processes.
+    pub fn lock_exclusive(&self) -> Result<()> {
+        self.locks.acquire(&self.resource, self.id)
+    }
+
+    /// Release this session's exclusive lock (`viUnlock`).
+    pub fn unlock(&self) -> Result<()> {
+        self.locks.release(&self.resource, self.id)
+    }
+
+    /// Close the session (`viClose`) and release the device.
+    ///
+    /// Further operations fail with `VI_ERROR_INV_OBJECT`. Closing a closed
+    /// session does nothing.
     pub async fn close(&self) -> Result<()> {
-        let mut conn = self.connection.lock().await;
-        conn.close().await
+        let conn = self.connection.lock().await.take();
+        self.locks.release_if_held(&self.resource, self.id);
+        match conn {
+            Some(mut conn) => {
+                tracing::debug!(session = self.id.raw(), "session closed");
+                conn.close().await
+            }
+            None => Ok(()),
+        }
     }
 
-    /// Clear the device (device-specific).
+    /// Clear the device (`viClear`).
     pub async fn clear(&self) -> Result<()> {
-        let mut conn = self.connection.lock().await;
-        conn.clear().await
+        tracing::debug!(session = self.id.raw(), "clear");
+        self.with_connection(async |conn| conn.clear().await).await
     }
 
-    /// Trigger the device (device-specific).
+    /// Trigger the device (`viAssertTrigger`).
     pub async fn trigger(&self) -> Result<()> {
-        let mut conn = self.connection.lock().await;
-        conn.trigger().await
+        self.with_connection(async |conn| conn.trigger().await)
+            .await
     }
 
-    /// Read status byte (for IEEE 488.2 devices).
+    /// Read status byte (`viReadSTB`, for IEEE 488.2 devices).
     pub async fn read_stb(&self) -> Result<u8> {
-        let mut conn = self.connection.lock().await;
-        conn.read_stb().await
+        self.with_connection(async |conn| conn.read_stb().await)
+            .await
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The connection itself is closed by dropping it.
+        self.locks.release_if_held(&self.resource, self.id);
     }
 }
 
@@ -694,5 +895,167 @@ mod tests {
         let (session, _) = block_device();
         session.write_string("SMALL?").await.unwrap();
         assert_eq!(session.read_block().await.unwrap(), b"he\nlo");
+    }
+
+    fn tcp_session(dev: MockDevice, id: u32, locks: &Arc<LockTable>) -> Session {
+        let address: ResourceAddress = "TCPIP0::10.0.0.5::5025::SOCKET".parse().unwrap();
+        let mut s = Session::new(SessionId::new(id), address, Box::new(dev));
+        s.set_lock_table(locks.clone());
+        s
+    }
+
+    #[tokio::test]
+    async fn session_attributes_round_trip() {
+        let (session, _) = mock();
+        session
+            .set_attribute(attrs::TMO_VALUE, 1234u32)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.get_attribute(attrs::TMO_VALUE).await.unwrap(),
+            AttrValue::U32(1234)
+        );
+        assert_eq!(session.attributes().await.timeout_ms, 1234);
+
+        session.set_attribute(attrs::TERMCHAR, b'\r').await.unwrap();
+        session
+            .set_attribute(attrs::TERMCHAR_EN, true)
+            .await
+            .unwrap();
+        let a = session.attributes().await;
+        assert_eq!((a.term_char, a.term_char_enabled), (b'\r', true));
+
+        session
+            .set_attribute(attrs::SEND_END_EN, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.get_attribute(attrs::SEND_END_EN).await.unwrap(),
+            AttrValue::Bool(false)
+        );
+
+        // Wrong value types are rejected and change nothing.
+        let err = session
+            .set_attribute(attrs::TMO_VALUE, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_NSUP_ATTR_STATE);
+        assert_eq!(session.attributes().await.timeout_ms, 1234);
+    }
+
+    #[tokio::test]
+    async fn address_attributes_are_read_only() {
+        let (session, _) = mock();
+        let get = async |attr| session.get_attribute(attr).await.unwrap();
+        assert_eq!(get(attrs::MANF_ID).await, AttrValue::U16(0x1234));
+        assert_eq!(get(attrs::MODEL_CODE).await, AttrValue::U16(0x5678));
+        assert_eq!(
+            get(attrs::USB_SERIAL_NUM).await,
+            AttrValue::String("T".into())
+        );
+        assert_eq!(get(attrs::INTF_TYPE).await, AttrValue::U16(7));
+        assert_eq!(get(attrs::INTF_NUM).await, AttrValue::U16(0));
+        assert_eq!(
+            get(attrs::RSRC_CLASS).await,
+            AttrValue::String("INSTR".into())
+        );
+        assert_eq!(
+            get(attrs::RSRC_NAME).await,
+            AttrValue::String("USB0::0x1234::0x5678::T::INSTR".into())
+        );
+
+        let err = session
+            .set_attribute(attrs::MANF_ID, 1u16)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_ATTR_READONLY);
+        // TCP attributes don't apply to a USB session.
+        let err = session.get_attribute(attrs::TCPIP_PORT).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_NSUP_ATTR);
+    }
+
+    #[tokio::test]
+    async fn tcp_address_attributes() {
+        let (dev, _) = MockDevice::new();
+        let session = tcp_session(dev, 1, &Arc::default());
+        let get = async |attr| session.get_attribute(attr).await.unwrap();
+        assert_eq!(
+            get(attrs::TCPIP_ADDR).await,
+            AttrValue::String("10.0.0.5".into())
+        );
+        assert_eq!(get(attrs::TCPIP_PORT).await, AttrValue::U16(5025));
+        assert_eq!(get(attrs::INTF_TYPE).await, AttrValue::U16(6));
+        assert_eq!(
+            get(attrs::INTF_INST_NAME).await,
+            AttrValue::String("TCPIP0".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn exclusive_lock_blocks_other_sessions() {
+        let locks = Arc::new(LockTable::default());
+        let (dev_a, _) = MockDevice::responding(|_| b"A\n".to_vec());
+        let (dev_b, _) = MockDevice::responding(|_| b"B\n".to_vec());
+        let a = tcp_session(dev_a, 1, &locks);
+        let b = tcp_session(dev_b, 2, &locks);
+
+        a.lock_exclusive().unwrap();
+        assert_eq!(
+            a.get_attribute(attrs::RSRC_LOCK_STATE).await.unwrap(),
+            AttrValue::U32(1)
+        );
+        assert_eq!(a.query("X").await.unwrap(), "A\n");
+
+        let err = b.query("X").await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_RSRC_LOCKED);
+        let err = b.lock_exclusive().unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_RSRC_LOCKED);
+        let err = b.unlock().unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_SESN_NLOCKED);
+        // Attributes stay readable while another session holds the lock.
+        b.get_attribute(attrs::TMO_VALUE).await.unwrap();
+
+        a.unlock().unwrap();
+        assert_eq!(b.query("X").await.unwrap(), "B\n");
+    }
+
+    #[tokio::test]
+    async fn close_and_drop_release_the_lock() {
+        let locks = Arc::new(LockTable::default());
+        let (dev_a, state_a) = MockDevice::new();
+        let (dev_b, _) = MockDevice::new();
+        let a = tcp_session(dev_a, 1, &locks);
+        let b = tcp_session(dev_b, 2, &locks);
+
+        a.lock_exclusive().unwrap();
+        a.close().await.unwrap();
+        assert!(state_a.lock().closed);
+        assert!(a.is_closed().await);
+        b.lock_exclusive().unwrap();
+
+        drop(b);
+        assert_eq!(locks.holder("TCPIP0::10.0.0.5::5025::SOCKET"), None);
+    }
+
+    #[tokio::test]
+    async fn closed_session_rejects_operations() {
+        let (session, state) = mock();
+        session.close().await.unwrap();
+        session.close().await.unwrap();
+        assert!(state.lock().closed);
+
+        for err in [
+            session.write_string("X").await.unwrap_err(),
+            session.query("X").await.unwrap_err(),
+            session.clear().await.unwrap_err(),
+            session
+                .get_attribute(attrs::USB_PROTOCOL)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code(), StatusCode::ERROR_INV_OBJECT);
+        }
+        // Session-level attributes are still readable.
+        session.get_attribute(attrs::TMO_VALUE).await.unwrap();
     }
 }

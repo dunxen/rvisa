@@ -1,15 +1,15 @@
 //! TCP/IP interface implementation.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
+use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::attribute::{self, AttrValue, attrs};
 use crate::error::{Error, Result};
 use crate::resource::types::{InterfaceType, ResourceAddress, ResourceClass};
 use crate::session::{Session, SessionAttributes};
-use crate::types::StatusCode;
+use crate::types::{StatusCode, ViAttr};
 
 use super::{
     DeviceConnection, Interface, InterfaceCapabilities, ReadOutcome, ReadStatus, SessionId,
@@ -150,14 +150,12 @@ impl TcpSocketConnection {
             format!("{host}:{port}")
         };
 
-        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| Error::new(StatusCode::ERROR_TMO).with_context("connection timeout"))?
-            .map_err(|e| {
-                Error::new(StatusCode::ERROR_RSRC_NFOUND)
-                    .with_context(format!("failed to connect to {}", addr))
-                    .with_source(e)
-            })?;
+        // The resource manager bounds this with the open timeout.
+        let stream = TcpStream::connect((host, port)).await.map_err(|e| {
+            Error::new(StatusCode::ERROR_RSRC_NFOUND)
+                .with_context(format!("failed to connect to {}", addr))
+                .with_source(e)
+        })?;
 
         // Disable Nagle's algorithm for lower latency
         stream.set_nodelay(true)?;
@@ -184,6 +182,24 @@ impl TcpSocketConnection {
 
 #[async_trait]
 impl DeviceConnection for TcpSocketConnection {
+    async fn get_attribute(&mut self, attr: ViAttr) -> Result<AttrValue> {
+        match attr {
+            attrs::TCPIP_NODELAY => Ok(self.stream.nodelay()?.into()),
+            attrs::TCPIP_KEEPALIVE => Ok(SockRef::from(&self.stream).keepalive()?.into()),
+            _ => Err(attribute::not_supported(attr)),
+        }
+    }
+
+    async fn set_attribute(&mut self, attr: ViAttr, value: &AttrValue) -> Result<()> {
+        match attr {
+            attrs::TCPIP_NODELAY => Ok(self.stream.set_nodelay(value.as_bool(attr)?)?),
+            attrs::TCPIP_KEEPALIVE => {
+                Ok(SockRef::from(&self.stream).set_keepalive(value.as_bool(attr)?)?)
+            }
+            _ => Err(attribute::not_supported(attr)),
+        }
+    }
+
     async fn write(&mut self, data: &[u8], _end: bool) -> Result<usize> {
         self.stream.write_all(data).await?;
         self.stream.flush().await?;
@@ -265,6 +281,7 @@ impl DeviceConnection for TcpSocketConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::net::TcpListener;
 
     /// Connect to a local listener and return both ends.
@@ -287,6 +304,30 @@ mod tests {
         let outcome = conn.read(&mut buf, term).await.unwrap();
         buf.truncate(outcome.count);
         (String::from_utf8(buf).unwrap(), outcome.status)
+    }
+
+    #[tokio::test]
+    async fn socket_attributes() {
+        use crate::attribute::{AttrValue, attrs};
+
+        let (mut conn, _server) = pair().await;
+        assert_eq!(
+            conn.get_attribute(attrs::TCPIP_NODELAY).await.unwrap(),
+            AttrValue::Bool(true)
+        );
+        for attr in [attrs::TCPIP_NODELAY, attrs::TCPIP_KEEPALIVE] {
+            for on in [true, false] {
+                conn.set_attribute(attr, &on.into()).await.unwrap();
+                assert_eq!(conn.get_attribute(attr).await.unwrap(), AttrValue::Bool(on));
+            }
+        }
+        let err = conn
+            .set_attribute(attrs::TCPIP_NODELAY, &AttrValue::U32(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_NSUP_ATTR_STATE);
+        let err = conn.get_attribute(attrs::USB_PROTOCOL).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ERROR_NSUP_ATTR);
     }
 
     #[tokio::test]
