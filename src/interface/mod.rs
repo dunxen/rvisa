@@ -12,6 +12,8 @@ pub mod tcpip;
 #[cfg(test)]
 pub(crate) mod mock;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 use crate::attribute::AttrValue;
@@ -173,6 +175,19 @@ pub trait DeviceConnection: Send + Sync {
     /// else is passed here. The default supports none.
     async fn get_attribute(&mut self, attr: ViAttr) -> Result<AttrValue> {
         Err(crate::attribute::not_supported(attr))
+    }
+
+    /// Tell the connection the session's I/O timeout before each read or
+    /// write (`None` is infinite).
+    ///
+    /// Return `true` if the connection enforces the timeout itself (as
+    /// VXI-11 and HiSLIP devices do, failing with `VI_ERROR_TMO`). The session
+    /// then allows a grace period before cancelling the operation, so that
+    /// the device's own timeout normally wins and the connection stays in
+    /// step. The default returns `false`.
+    fn set_io_timeout(&mut self, timeout: Option<Duration>) -> bool {
+        let _ = timeout;
+        false
     }
 
     /// Set a transport-specific attribute. The default supports none.

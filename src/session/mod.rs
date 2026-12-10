@@ -95,12 +95,16 @@ impl SessionAttributes {
     }
 }
 
-/// Run a future under the session's configured timeout, if any.
-async fn with_timeout<F, T>(timeout_ms: u32, fut: F) -> Result<T>
+/// Extra time given to connections that enforce the I/O timeout themselves,
+/// so the device's timeout fires first.
+const DEVICE_TIMEOUT_GRACE: Duration = Duration::from_secs(1);
+
+/// Run a future under a timeout, if any.
+async fn with_timeout<F, T>(limit: Option<Duration>, fut: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    match Timeout::from_millis(timeout_ms).as_duration() {
+    match limit {
         // Infinite timeout: don't wrap.
         None => fut.await,
         Some(d) if d.is_zero() => {
@@ -127,9 +131,21 @@ struct Io<'a> {
 }
 
 impl Io<'_> {
+    /// Pass the session timeout to the connection and return the limit to
+    /// apply on this side.
+    fn timeout(&mut self) -> Option<Duration> {
+        let timeout = Timeout::from_millis(self.attrs.timeout_ms).as_duration();
+        if self.conn.set_io_timeout(timeout) {
+            timeout.map(|d| d + DEVICE_TIMEOUT_GRACE)
+        } else {
+            timeout
+        }
+    }
+
     async fn write(&mut self, data: &[u8]) -> Result<usize> {
         let end = self.attrs.send_end_enabled;
-        with_timeout(self.attrs.timeout_ms, self.conn.write(data, end)).await
+        let limit = self.timeout();
+        with_timeout(limit, self.conn.write(data, end)).await
     }
 
     async fn write_command(&mut self, command: &str) -> Result<usize> {
@@ -138,7 +154,8 @@ impl Io<'_> {
     }
 
     async fn read(&mut self, buf: &mut [u8], term_char: Option<u8>) -> Result<ReadOutcome> {
-        with_timeout(self.attrs.timeout_ms, self.conn.read(buf, term_char)).await
+        let limit = self.timeout();
+        with_timeout(limit, self.conn.read(buf, term_char)).await
     }
 
     /// Read until END or the termination character, however long that takes.

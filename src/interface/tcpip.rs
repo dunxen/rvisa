@@ -80,9 +80,12 @@ impl Interface for TcpIpInterface {
                 Box::new(conn)
             }
             ResourceClass::Instr => {
-                // For INSTR, use the default port
-                let conn = TcpSocketConnection::connect(&tcp_addr.host, self.default_port).await?;
-                Box::new(conn)
+                let device = tcp_addr
+                    .lan_device_name
+                    .as_deref()
+                    .unwrap_or(crate::vxi11::DEFAULT_DEVICE_NAME);
+                let conn = crate::vxi11::Vxi11Connection::connect(&tcp_addr.host, device).await?;
+                return Ok(Session::new(session_id, address, Box::new(conn)));
             }
             _ => {
                 return Err(

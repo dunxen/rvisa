@@ -49,6 +49,9 @@ pub mod types;
 #[cfg(feature = "usb")]
 pub mod usbtmc;
 
+#[cfg(feature = "tcpip")]
+pub mod vxi11;
+
 pub mod attribute;
 pub mod interface;
 pub mod rm;
