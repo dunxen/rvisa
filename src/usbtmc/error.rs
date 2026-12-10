@@ -40,10 +40,6 @@ pub enum TmcError {
         /// Received bTag value.
         received: u8,
     },
-
-    /// Transfer timeout.
-    #[error("transfer timeout")]
-    Timeout,
 }
 
 impl From<TmcError> for Error {
@@ -55,7 +51,6 @@ impl From<TmcError> for Error {
             }
             TmcError::ClearFailed | TmcError::AbortFailed => StatusCode::ERROR_ABORT,
             TmcError::InvalidResponse | TmcError::BTagMismatch { .. } => StatusCode::ERROR_IO,
-            TmcError::Timeout => StatusCode::ERROR_TMO,
         };
 
         Error::new(code).with_context(err.to_string())

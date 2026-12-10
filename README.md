@@ -50,6 +50,17 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="5345", MODE="0666"
 
 Reload rules: `sudo udevadm control --reload-rules && sudo udevadm trigger`
 
+### USB resource strings
+
+- The serial number must match the device's exactly. Devices without a serial
+  number are listed, and matched, as serial number `0`.
+- Discovery reads the descriptors the OS has cached, so it lists devices even
+  when you don't have permission to open them; opening one then fails with
+  `ERROR_NPERMISSION`.
+- If an I/O operation times out, the transfer is aborted using the USBTMC
+  abort sequence before the next operation, so a late response is never
+  returned as the answer to a later query.
+
 ## Usage
 
 ### Basic Example

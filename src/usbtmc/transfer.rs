@@ -102,8 +102,28 @@ pub fn build_request_dev_dep_msg_in(
     packet
 }
 
-/// Parse a DEV_DEP_MSG_IN response.
-pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
+/// Header of a DEV_DEP_MSG_IN response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsgInHeader {
+    /// bTag echoed by the device.
+    pub btag: u8,
+    /// Number of message bytes that follow the header.
+    pub transfer_size: usize,
+    /// End-of-message bit (bmTransferAttributes bit 0).
+    pub eom: bool,
+    /// Ended on the termination character (bmTransferAttributes bit 1).
+    pub term_char: bool,
+}
+
+impl MsgInHeader {
+    /// Header plus data, without alignment padding.
+    pub fn message_len(&self) -> usize {
+        HEADER_SIZE + self.transfer_size
+    }
+}
+
+/// Parse the 12-byte header at the start of a DEV_DEP_MSG_IN response.
+pub fn parse_dev_dep_msg_in_header(data: &[u8]) -> Result<MsgInHeader> {
     if data.len() < HEADER_SIZE {
         return Err(Error::new(StatusCode::ERROR_IO).with_context("response too short"));
     }
@@ -114,24 +134,30 @@ pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
     }
 
     let btag = data[1];
-    let btag_inverse = data[2];
-    if btag_inverse != !btag {
+    if data[2] != !btag {
         return Err(Error::new(StatusCode::ERROR_IO).with_context("bTag verification failed"));
     }
 
-    let transfer_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    let eom = (data[8] & 0x01) != 0;
-    let term_char = (data[8] & 0x02) != 0;
+    Ok(MsgInHeader {
+        btag,
+        transfer_size: u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize,
+        eom: (data[8] & 0x01) != 0,
+        term_char: (data[8] & 0x02) != 0,
+    })
+}
 
-    if data.len() < HEADER_SIZE + transfer_size {
+/// Parse a complete DEV_DEP_MSG_IN response.
+pub fn parse_dev_dep_msg_in(data: &[u8]) -> Result<MsgInResponse> {
+    let header = parse_dev_dep_msg_in_header(data)?;
+    if data.len() < header.message_len() {
         return Err(Error::new(StatusCode::ERROR_IO).with_context("response data truncated"));
     }
 
     Ok(MsgInResponse {
-        data: data[HEADER_SIZE..HEADER_SIZE + transfer_size].to_vec(),
-        btag,
-        eom,
-        term_char,
+        data: data[HEADER_SIZE..header.message_len()].to_vec(),
+        btag: header.btag,
+        eom: header.eom,
+        term_char: header.term_char,
     })
 }
 

@@ -26,7 +26,7 @@ thiserror = "2"
 regex = "1"
 
 # USB support (pure Rust, async)
-nusb = { version = "0.1", optional = true }
+nusb = { version = "0.2", optional = true }
 
 # Utilities
 parking_lot = "0.12"
