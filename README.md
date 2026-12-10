@@ -18,7 +18,7 @@ A pure Rust implementation of the VISA (Virtual Instrument Software Architecture
 | USB TMC / USB488 | Working | `nusb` |
 | TCP/IP VXI-11 (`TCPIP::host[::inst0]::INSTR`) | Working — read/write, clear, trigger, status byte | built-in ONC RPC |
 | TCP/IP raw socket (`TCPIP::host::port::SOCKET`) | Working | `tokio::net` |
-| TCP/IP HiSLIP | Planned | - |
+| TCP/IP HiSLIP (`TCPIP::host::hislip0[,port]::INSTR`) | Working — read/write, device clear, trigger, status byte | built-in |
 | Serial (RS-232) | Planned | `tokio-serial` |
 | GPIB | Planned | - |
 
@@ -200,6 +200,7 @@ rvisa/
 │   │   └── discovery.rs# USB device enumeration
 │   ├── interface/      # Abstract device interface, TCP/IP transport
 │   ├── vxi11/          # VXI-11 client (XDR, ONC RPC, core/abort channels)
+│   ├── hislip/         # HiSLIP client (IVI-6.1)
 │   ├── ieee488.rs      # IEEE 488.2 block parsing
 │   ├── attribute/      # VISA attributes
 │   ├── types/          # Status codes, types
@@ -218,7 +219,7 @@ rvisa/
 | Async support | Native | Polling/callbacks |
 | Binary size | Small | Large (~500MB installed) |
 | Cross-platform | Linux (more planned) | Windows, Linux, macOS |
-| Interface coverage | USB TMC, VXI-11, raw socket | All interfaces |
+| Interface coverage | USB TMC, VXI-11, HiSLIP, raw socket | All interfaces |
 
 ## License
 

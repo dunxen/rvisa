@@ -50,6 +50,8 @@ pub mod types;
 pub mod usbtmc;
 
 #[cfg(feature = "tcpip")]
+pub mod hislip;
+#[cfg(feature = "tcpip")]
 pub mod vxi11;
 
 pub mod attribute;

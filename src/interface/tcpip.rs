@@ -84,8 +84,17 @@ impl Interface for TcpIpInterface {
                     .lan_device_name
                     .as_deref()
                     .unwrap_or(crate::vxi11::DEFAULT_DEVICE_NAME);
-                let conn = crate::vxi11::Vxi11Connection::connect(&tcp_addr.host, device).await?;
-                return Ok(Session::new(session_id, address, Box::new(conn)));
+                let conn: Box<dyn DeviceConnection> = match crate::hislip::parse_device_name(device)
+                {
+                    Some((sub_address, port)) => Box::new(
+                        crate::hislip::HislipConnection::connect(&tcp_addr.host, port, sub_address)
+                            .await?,
+                    ),
+                    None => Box::new(
+                        crate::vxi11::Vxi11Connection::connect(&tcp_addr.host, device).await?,
+                    ),
+                };
+                return Ok(Session::new(session_id, address, conn));
             }
             _ => {
                 return Err(
