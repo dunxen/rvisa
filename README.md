@@ -31,6 +31,8 @@ rvisa = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
+The minimum supported Rust version (MSRV) is **1.88**.
+
 ### Linux USB Permissions
 
 On Linux, you may need udev rules for USB access without root:

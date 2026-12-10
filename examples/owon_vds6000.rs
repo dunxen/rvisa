@@ -279,10 +279,26 @@ async fn configure_for_1khz_sine(instr: &Session) -> rvisa::Result<()> {
 async fn save_screenshot(instr: &Session, filename: &str) -> rvisa::Result<()> {
     // Note: Screenshot command may vary by firmware version
     // This is a placeholder - check your specific device's commands
-    let _screenshot_data = instr.query(":DISPlay:DATA? BMP").await?;
+    // The response is binary (an IEEE 488.2 block containing a BMP), so it
+    // must be read as bytes rather than as a UTF-8 string.
+    let data = instr
+        .query_bytes(":DISPlay:DATA? BMP", 4 * 1024 * 1024)
+        .await?;
 
-    // The data would typically be saved to a file
-    println!("Screenshot would be saved to: {}", filename);
+    // Strip the definite-length block header (#<n><len...>) if present.
+    let payload = match data.first() {
+        Some(b'#') => {
+            let n = data
+                .get(1)
+                .and_then(|d| (*d as char).to_digit(10))
+                .unwrap_or(0) as usize;
+            data.get(2 + n..).unwrap_or(&[])
+        }
+        _ => &data[..],
+    };
+
+    std::fs::write(filename, payload)?;
+    println!("Saved {} bytes to {}", payload.len(), filename);
 
     Ok(())
 }
